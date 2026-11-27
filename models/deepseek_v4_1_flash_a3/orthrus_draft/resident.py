@@ -148,7 +148,6 @@ class ResidentDraft:
         self.counts = torch.zeros(C.EP_SIZE, dtype=torch.int32).share_memory_()
         self.previous_owners = set()
         self.sampled = torch.empty((C.MAX_LOGIT_ROWS, C.SAMPLED_IDS_PAD), dtype=torch.int32)
-        self.logits = torch.empty((C.MAX_LOGIT_ROWS, C.FLASH.vocab_size), dtype=torch.float32)
         model, block = C.FLASH, geometry.block
         self.ranks = []
         self.capture_inputs = make_draft_input_images(block, geometry.buckets[0]) if self.last_layers else None
@@ -180,7 +179,9 @@ class ResidentDraft:
             self.ranks.append(banks)
             if self.capture_inputs is not None and rank % C.TP_SIZE == 0:
                 capture = self.capture_inputs.bind(g.runtime, rank)
-                capture["logits"] = g.runtime.alloc_tensor(self.logits.shape, self.logits.dtype, worker_id=rank)
+                capture["logits"] = g.runtime.alloc_tensor(
+                    (C.MAX_LOGIT_ROWS, model.vocab_size), torch.float32, worker_id=rank,
+                )
                 self.capture_banks[rank] = capture
 
         self.arguments = []
@@ -267,12 +268,9 @@ class ResidentDraft:
                 FinalState(output["x_hc"], output["pre_mix"]), tapes, tuple(record.pages),
             )
         g.runtime.run(self.program, *arguments, 1, config=g.config)
-        sampled, logits = self.sampled[:candidates], self.logits[:candidates]
-        for name, value in (("sampled_ids", sampled), ("logits", logits)):
-            source = output[name] if name == "logits" else self.ranks[owner][name]
-            g.runtime.copy_from(value.data_ptr(), source.data_ptr, value.nbytes, worker_id=owner)
-        if not torch.isfinite(logits).all():
+        sampled = self.sampled[:max(candidates, capture_rows)]
+        source = self.ranks[owner]["sampled_ids"]
+        g.runtime.copy_from(sampled.data_ptr(), source.data_ptr, sampled.nbytes, worker_id=owner)
+        if not bool((sampled[:, C.SAMPLED_FINITE_COLUMN] == 1).all()):
             raise FloatingPointError("Nonfinite Orthrus draft logits")
-        if not torch.equal(logits.argmax(dim=1), sampled[:, 0]):
-            raise RuntimeError("Orthrus draft sampler differs from the vocabulary argmax")
-        return sampled[:, 0].tolist()
+        return sampled[:candidates, 0].tolist()

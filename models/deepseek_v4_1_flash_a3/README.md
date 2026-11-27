@@ -114,9 +114,13 @@ Use it after Prefill when the anchor is pending. Each DP owner's total input
 rows, including one anchor per request, must fit the Decode and LM-head
 capacities. Each reply includes the accepted candidate count and emitted
 tokens. The final token in each reply is pending for the next dispatch.
-Verification validates finite logits and checks device greedy IDs against the
-full-vocabulary argmax. On rejection, it restores the touched device slices
-and Engram history, then commits the kept inputs through Decode.
+The LM head returns greedy IDs with a finite-row flag. Serving reads this
+compact output and reads full-vocabulary rows only for committed teacher
+feedback. The diagnostic can compare the device IDs against the host argmax.
+Verify appends causal cache rows at their absolute positions. Accepting a
+prefix advances its visible length and truncates Engram history to the same
+boundary. A C2A ring as wide as the maximum Verify holds the predecessor
+needed for continuation at every possible accepted length.
 
 With a matched pair of freshly compiled artifacts, run the test across the
 physical page boundary on sixteen local A3 devices:

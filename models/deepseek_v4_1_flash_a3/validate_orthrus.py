@@ -47,6 +47,27 @@ def validate_resident_verifier(session, prompt, *, width=8):
             raise ValueError(f"Committed cache diverged from serial Decode after acceptance length {accepted}")
         reports.append(dict(accepted=accepted, emitted=len(reply.tokens), continuation_token=following))
         session.release(handle)
+
+    if len(prompt) + width + 3 <= session.context:
+        handle, pending = prefill("chained")
+        cursor = 0
+        for step, accepted in enumerate((0, 1, 0)):
+            kept = serial[cursor + 1:cursor + accepted + 1]
+            wrong = (serial[cursor + accepted + 1] + 1) % C.FLASH.vocab_size
+            candidates = [*kept, *([wrong] * (width - 1 - accepted))]
+            teacher = {handle: None}
+            reply = session.verify_batch([(handle, pending, candidates)], teacher=teacher)[handle]
+            want = tuple(serial[cursor + 1:cursor + accepted + 2])
+            if reply.accepted != accepted or reply.tokens != want:
+                raise ValueError(f"Chained verification diverged at step {step}")
+            if teacher[handle].shape[0] != len(want) or tuple(teacher[handle].argmax(dim=1).tolist()) != want:
+                raise ValueError(f"Teacher rows differ from the committed continuation at step {step}")
+            pending = reply.tokens[-1]
+            cursor += len(want)
+            reports.append(dict(chain_step=step, accepted=accepted, emitted=len(want), teacher_rows=len(want)))
+        if decode(handle, pending) != serial[cursor + 1]:
+            raise ValueError("Committed cache diverged after consecutive rejected blocks")
+        session.release(handle)
     return reports
 
 
@@ -100,7 +121,7 @@ def main():
     report = {}
     engram = HostEngram(checkpoint, tokenizer)
     with open_packed_session(options, devices, ResidentWeights(checkpoint), engram, memory, report,
-                             request_slots=1) as session:
+                             request_slots=1, audit_logits=True) as session:
         cases = validate_resident_verifier(session, prompt, width=args.width)
     print(json.dumps(dict(passed=True, width=args.width, cases=cases)), flush=True)
 

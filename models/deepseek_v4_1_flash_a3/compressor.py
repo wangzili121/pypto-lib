@@ -454,15 +454,16 @@ def c2a_compressor_state_write(
     flat = pl.reshape(state_cache, [state_rows, STATE_WIDTH])
     starts = pl.tensor.dim(query_start_loc, 0)
     requests = pl.max(0, pl.min(pl.tensor.dim(state_block_table, 0), starts - 1))
-    tail_rows = requests * STATE_CAPACITY
+    tail_width = pl.max(1, pl.min(num_tokens, STATE_CAPACITY))
+    tail_rows = requests * tail_width
     workers = pl.max(1, pl.min(pl.min(tail_rows, 16), pl.system.available_aiv_count()))
     with pl.spmd(workers, name_hint="state_cmp", deps=[pair_ready]) as state_tid:
         worker = pl.tile.get_block_idx()
         for row in pl.range(worker, tail_rows, workers):
-            request = row // STATE_CAPACITY
+            request = row // tail_width
             start = pl.max(0, pl.read(query_start_loc, [request]))
             end = pl.min(pl.read(query_start_loc, [request + 1]), num_tokens)
-            token = end - STATE_CAPACITY + row % STATE_CAPACITY
+            token = end - tail_width + row % tail_width
             if token >= start:
                 token_request = pl.read(token_to_req_indices, [token])
                 block = pl.cast(pl.read(state_block_table, [request, 0]), pl.INDEX)

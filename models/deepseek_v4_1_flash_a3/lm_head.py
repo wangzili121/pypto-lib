@@ -47,7 +47,7 @@ from pypto.ir import DistributedConfig
 
 from .config import DP_SIZE as CONFIG_DP_SIZE
 from .config import FLASH as M
-from .config import MAX_LOGIT_ROWS, SAMPLED_IDS_PAD
+from .config import MAX_LOGIT_ROWS, SAMPLED_FINITE_COLUMN, SAMPLED_IDS_PAD
 from .config import TP_SIZE as CONFIG_TP_SIZE
 from .hc import hc_head, golden_hc_collapse
 from .rmsnorm import rms_norm_tiled, golden_rms_norm_tiled
@@ -360,7 +360,7 @@ def greedy_sample(
     logits: pl.Tensor[[MAX_LOGIT_ROWS, VOCAB], pl.FP32],
     sampled_ids: pl.Tensor[[MAX_LOGIT_ROWS, SAMPLED_IDS_PAD], pl.INT32],
 ):
-    """Select the first maximum token id from each full-vocabulary logits row."""
+    """Select the first maximum and report whether the complete row is finite."""
     sample_tiles = MAX_LOGIT_ROWS
     sample_workers = pl.max(1, pl.min(sample_tiles, pl.system.available_aiv_count()))
     for sample_worker in pl.spmd(sample_workers, name_hint="lm_head_greedy_sample"):
@@ -372,12 +372,15 @@ def greedy_sample(
                 dtype=pl.FP32,
                 value=-3.402823e38,
             )
+            finite_lanes = pl.full([1, GREEDY_VOCAB_CHUNK], dtype=pl.FP32, value=1.0)
             for chunk in pl.range(GREEDY_NUM_VOCAB_CHUNKS):
                 chunk_start = chunk * GREEDY_VOCAB_CHUNK
                 scores = logits[
                     row : row + 1,
                     chunk_start : chunk_start + GREEDY_VOCAB_CHUNK,
                 ]
+                finite = pl.cmp(pl.abs(scores), 3.4028234663852886e38, cmp_type=3)
+                finite_lanes = pl.minimum(finite_lanes, finite)
                 sorted_pairs = pl.sort32(scores, chunk_idx_init)
                 sorted_pairs = pl.mrgsort(sorted_pairs, block_len=64)
                 sorted_pairs = pl.mrgsort(
@@ -425,6 +428,11 @@ def greedy_sample(
                 value=0,
             )
             pl.write(sampled_row, [0, 0], chunk_base + winning_offset)
+            finite_blocks = pl.row_min(pl.reshape(finite_lanes, [8, GREEDY_VOCAB_CHUNK // 8]))
+            finite_row = pl.cast(1, pl.INT32)
+            for lane in pl.unroll(8):
+                finite_row = pl.min(finite_row, pl.cast(pl.read(finite_blocks, [lane, 0]), pl.INT32))
+            pl.write(sampled_row, [0, SAMPLED_FINITE_COLUMN], finite_row)
             sampled_ids[row : row + 1, :] = sampled_row
 
     return sampled_ids
@@ -633,6 +641,7 @@ def golden_lm_head(tensors):
             tensors["logits"],
             dim=-1,
         ).to(torch.int32)
+        tensors["sampled_ids"][:, :, SAMPLED_FINITE_COLUMN] = torch.isfinite(tensors["logits"]).all(dim=-1)
 
 
 def golden_final_output(tensors):
@@ -725,11 +734,13 @@ def build_tensor_specs(num_tokens=TEST_TOKENS, *, final=False, checkpoint=None, 
 def compare_sampled_ids(actual, _expected, *, actual_outputs, **_):
     import torch
 
+    logits = actual_outputs["logits"].cpu()
     expected = torch.zeros_like(actual)
     expected[:, :, 0] = torch.argmax(
-        actual_outputs["logits"].cpu(),
+        logits,
         dim=-1,
     ).to(torch.int32)
+    expected[:, :, SAMPLED_FINITE_COLUMN] = torch.isfinite(logits).all(dim=-1)
     if torch.equal(actual, expected):
         return True, ""
     mismatch = actual != expected

@@ -234,10 +234,13 @@ FLASH = DeepSeekV41Config(
 
 
 BLOCK_SIZE = 128
-STATE_CAPACITY = 4
 MAX_BATCH_PER_DP = 12
 MAX_LOGIT_ROWS = 16
+# A verify writes at most MAX_LOGIT_ROWS positions per request. The ring
+# retains the predecessor of every possible committed prefix of that write.
+STATE_CAPACITY = MAX_LOGIT_ROWS
 SAMPLED_IDS_PAD = 8
+SAMPLED_FINITE_COLUMN = 1
 DSPARK_SPEC_TOKENS = 5
 DSPARK_DRAFT_LAYERS = 3
 DSPARK_QUERY_WIDTH = DSPARK_SPEC_TOKENS
@@ -256,7 +259,7 @@ INDEX_CACHE_GROUP = 32
 SWA_LAYER_COUNT = 2
 SHARED_NZ_PANEL = 64
 WEIGHT_LAYOUT_VERSION = "v41-a3-w8a8-dynamic-expert-nk-engram-qkv-wo-shared-nz-v9"
-CACHE_LAYOUT_VERSION = "v41-a3-u8-paged128-v1"
+CACHE_LAYOUT_VERSION = "v41-a3-u8-paged128-prefix-commit-v2"
 
 # Parallel configuration.
 TP_SIZE = 4
