@@ -129,3 +129,13 @@ python -m models.deepseek_v4_1_flash_a3.validate_orthrus \
 The gate compares every accepted prefix length and the next Decode output
 with serial greedy Decode. It uses teacher-forced candidate tokens to exercise
 the verifier independently of head quality.
+
+### Resident Orthrus draft
+
+`orthrus_draft.resident.ResidentDraft` binds a BF16 draft head to the existing
+resident A3 worker. It reads committed target history, uses bidirectional
+attention inside the proposal block, and sends candidates to the packed
+verifier. `orthrus_draft.online.learner.ResidentLearner` consumes full-vocabulary
+teacher rows on the committed sequence and updates the selected attention
+suffix on the same worker. The head loader checks the target checkpoint
+identity and the proposal geometry recorded in the head manifest.

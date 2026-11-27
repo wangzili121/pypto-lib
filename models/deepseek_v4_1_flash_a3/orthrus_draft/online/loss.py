@@ -12,7 +12,6 @@ from dataclasses import dataclass, field
 from math import isfinite
 from time import perf_counter
 
-from .profiling import active_profile, timed_stage
 from .loss_kernels import loss_vocabulary_tile, make_kl, make_tv
 
 TEACHER_COPY_SHARDS = 16
@@ -217,12 +216,8 @@ class PackedTeacherCopy:
         replica = loss.owners.index(owner)
         target, flags = list(loss.teacher.shards), list(self.padding)
         target[replica], flags[replica] = rows.buffer, rows.flags
-        with timed_stage("teacher_device_snapshot"):
-            loss.runtime.run(self.graph, self.source, loss._stack(target, rows.buffer.shape),
-                             loss._stack(flags, rows.flags.shape), owner, first, rows.rows, count, config=loss.config)
-        profile = active_profile()
-        if profile is not None and profile.current is not None:
-            profile.current["counts"]["teacher_device_bytes"] += count * loss.vocabulary * 4
+        loss.runtime.run(self.graph, self.source, loss._stack(target, rows.buffer.shape),
+                         loss._stack(flags, rows.flags.shape), owner, first, rows.rows, count, config=loss.config)
 
 
 def _require_finite_host(teacher):
@@ -288,8 +283,7 @@ class PackedLoss:
             teacher_stack = self._stack(source, shape)
         else:
             teacher = teacher.to(dtype=torch.float32).contiguous()
-            with timed_stage("teacher_check_host"):
-                _require_finite_host(teacher)
+            _require_finite_host(teacher)
             self.runtime.copy_to(self.teacher.shards[replica].data_ptr, teacher.data_ptr(),
                                  teacher.nbytes, worker_id=owner)
             teacher_stack, upload = self.teacher, teacher.nbytes
