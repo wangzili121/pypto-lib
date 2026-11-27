@@ -101,12 +101,11 @@ FUSED_LM_HEAD_CORES = 24
 _REPEAT_CHOICES = (1, 2, 4)
 REPEAT: int = _parse_int_argv("--repeat") or 1
 
-# Greedy sampling uses exact 256-token chunks so the real vocabulary has no
-# padded tail. The 505 chunk maxima are padded to 512 for the final merge sort.
-GREEDY_VOCAB_CHUNK = 256
-GREEDY_NUM_VOCAB_CHUNKS = VOCAB // GREEDY_VOCAB_CHUNK
-GREEDY_CHUNK_PAD = 512
-GREEDY_TOPK = 16
+GREEDY_VOCAB_TILE = 1280
+GREEDY_REDUCE_ROWS = 8
+GREEDY_REDUCE_TILE = GREEDY_VOCAB_TILE // GREEDY_REDUCE_ROWS
+GREEDY_INVALID_INDEX = float(VOCAB)
+FP32_MAX = 3.4028234663852886e38
 
 # Combine blocks: one per vocabulary tile, including the tail. Workers can process
 # multiple blocks when the available AIV count is below the logical block count.
@@ -358,82 +357,55 @@ def lm_head(
 @pl.jit.inline
 def greedy_sample(
     logits: pl.Tensor[[MAX_LOGIT_ROWS, VOCAB], pl.FP32],
+    logit_row_indices: pl.Tensor[[MAX_LOGIT_ROWS], pl.INT32],
     sampled_ids: pl.Tensor[[MAX_LOGIT_ROWS, SAMPLED_IDS_PAD], pl.INT32],
 ):
     """Select the first maximum and report whether the complete row is finite."""
-    sample_tiles = MAX_LOGIT_ROWS
-    sample_workers = pl.max(1, pl.min(sample_tiles, pl.system.available_aiv_count()))
-    for sample_worker in pl.spmd(sample_workers, name_hint="lm_head_greedy_sample"):
-        for row in pl.range(sample_worker, sample_tiles, sample_workers):
-            chunk_idx_init = pl.arange(0, [1, GREEDY_VOCAB_CHUNK], dtype=pl.UINT32)
-            chunk_maxima = pl.create_tensor([1, GREEDY_CHUNK_PAD], dtype=pl.FP32)
-            chunk_maxima[:, :] = pl.full(
-                [1, GREEDY_CHUNK_PAD],
-                dtype=pl.FP32,
-                value=-3.402823e38,
-            )
-            finite_lanes = pl.full([1, GREEDY_VOCAB_CHUNK], dtype=pl.FP32, value=1.0)
-            for chunk in pl.range(GREEDY_NUM_VOCAB_CHUNKS):
-                chunk_start = chunk * GREEDY_VOCAB_CHUNK
-                scores = logits[
-                    row : row + 1,
-                    chunk_start : chunk_start + GREEDY_VOCAB_CHUNK,
-                ]
-                finite = pl.cmp(pl.abs(scores), 3.4028234663852886e38, cmp_type=3)
-                finite_lanes = pl.minimum(finite_lanes, finite)
-                sorted_pairs = pl.sort32(scores, chunk_idx_init)
-                sorted_pairs = pl.mrgsort(sorted_pairs, block_len=64)
-                sorted_pairs = pl.mrgsort(
-                    sorted_pairs[:, 0:GREEDY_VOCAB_CHUNK],
-                    sorted_pairs[:, GREEDY_VOCAB_CHUNK : 2 * GREEDY_VOCAB_CHUNK],
-                )
-                top_pair = sorted_pairs[:, 0 : 2 * GREEDY_TOPK]
-                top_values = pl.gather(top_pair, mask_pattern=pl.tile.MaskPattern.P0101)
-                pl.write(chunk_maxima, [0, chunk], pl.read(top_values, [0, 0]))
+    workers = pl.max(1, pl.min(MAX_LOGIT_ROWS, pl.system.available_aiv_count()))
+    for worker in pl.spmd(workers, name_hint="lm_head_greedy_sample"):
+        for row in pl.range(worker, MAX_LOGIT_ROWS, workers):
+            winner = pl.cast(0, pl.INT32)
+            finite_flag = pl.cast(1, pl.INT32)
+            if pl.read(logit_row_indices, [row]) >= 0:
+                indices = pl.cast(pl.tile.arange(0, [1, GREEDY_VOCAB_TILE], dtype=pl.INT32), target_type=pl.FP32)
+                best_indices = indices
+                best_scores = pl.tile.full([1, GREEDY_VOCAB_TILE], dtype=pl.FP32, value=-FP32_MAX)
+                finite_lanes = pl.tile.full([1, GREEDY_VOCAB_TILE], dtype=pl.FP32, value=1.0)
+                # Strict comparisons retain the earliest winning index in each lane.
+                for column in pl.range(0, VOCAB, GREEDY_VOCAB_TILE):
+                    scores = pl.load(logits, [row, column], [1, GREEDY_VOCAB_TILE])
+                    finite = pl.tile.cmps(pl.abs(scores), FP32_MAX, cmp_type=3)
+                    finite_lanes = pl.tile.select(finite, finite_lanes, 0.0)
+                    better = pl.tile.cmp(scores, best_scores, cmp_type=4)
+                    offset = pl.cast(pl.cast(column, pl.INT32), pl.FP32)
+                    absolute_indices = pl.add(indices, offset)
+                    best_indices = pl.tile.select(better, absolute_indices, best_indices)
+                    best_scores = pl.tile.select(better, scores, best_scores)
 
-            maxima_idx_init = pl.arange(0, [1, GREEDY_CHUNK_PAD], dtype=pl.UINT32)
-            sorted_maxima = pl.sort32(chunk_maxima, maxima_idx_init)
-            sorted_maxima = pl.mrgsort(sorted_maxima, block_len=64)
-            sorted_maxima = pl.mrgsort(sorted_maxima, block_len=256)
-            top_maximum_pair = sorted_maxima[:, 0 : 2 * GREEDY_TOPK]
-            top_maximum_values = pl.gather(
-                top_maximum_pair,
-                mask_pattern=pl.tile.MaskPattern.P0101,
-            )
-            best_value = pl.read(top_maximum_values, [0, 0])
+                scratch = pl.create_tile([GREEDY_REDUCE_ROWS, GREEDY_REDUCE_TILE], dtype=pl.FP32)
+                score_rows = pl.reshape(best_scores, [GREEDY_REDUCE_ROWS, GREEDY_REDUCE_TILE])
+                maxima = pl.row_max(score_rows, tmp_tile=scratch)
+                maximum = pl.tile.read(maxima, [0, 0])
+                for lane in pl.unroll(1, GREEDY_REDUCE_ROWS):
+                    maximum = pl.max(maximum, pl.tile.read(maxima, [lane, 0]))
+                ties = pl.tile.cmps(best_scores, maximum, cmp_type=0)
+                winning_indices = pl.tile.select(ties, best_indices, GREEDY_INVALID_INDEX)
+                index_rows = pl.reshape(winning_indices, [GREEDY_REDUCE_ROWS, GREEDY_REDUCE_TILE])
+                finite_rows = pl.reshape(finite_lanes, [GREEDY_REDUCE_ROWS, GREEDY_REDUCE_TILE])
+                minima = pl.row_min(index_rows, tmp_tile=scratch)
+                flags = pl.row_min(finite_rows, tmp_tile=scratch)
+                minimum_index = pl.tile.read(minima, [0, 0])
+                finite_row = pl.tile.read(flags, [0, 0])
+                for lane in pl.unroll(1, GREEDY_REDUCE_ROWS):
+                    minimum_index = pl.min(minimum_index, pl.tile.read(minima, [lane, 0]))
+                    finite_row = pl.min(finite_row, pl.tile.read(flags, [lane, 0]))
+                winner = pl.cast(minimum_index, pl.INT32)
+                finite_flag = pl.cast(finite_row, pl.INT32)
 
-            # Reverse scans leave the lowest matching index selected, matching
-            # torch.argmax's first-occurrence tie behavior.
-            winning_chunk = pl.cast(0, pl.INT32)
-            for chunk in pl.range(GREEDY_NUM_VOCAB_CHUNKS):
-                scan_chunk = GREEDY_NUM_VOCAB_CHUNKS - 1 - chunk
-                if pl.read(chunk_maxima, [0, scan_chunk]) == best_value:
-                    winning_chunk = pl.cast(scan_chunk, pl.INT32)
-
-            chunk_base = winning_chunk * pl.cast(GREEDY_VOCAB_CHUNK, pl.INT32)
-            winning_scores = pl.slice(
-                logits,
-                [1, GREEDY_VOCAB_CHUNK],
-                [pl.cast(row, pl.INDEX), pl.cast(chunk_base, pl.INDEX)],
-            )
-            winning_offset = pl.cast(0, pl.INT32)
-            for offset in pl.range(GREEDY_VOCAB_CHUNK):
-                scan_offset = GREEDY_VOCAB_CHUNK - 1 - offset
-                if pl.read(winning_scores, [0, scan_offset]) == best_value:
-                    winning_offset = pl.cast(scan_offset, pl.INT32)
-            sampled_row = pl.create_tensor([1, SAMPLED_IDS_PAD], dtype=pl.INT32)
-            sampled_row[:, :] = pl.full(
-                [1, SAMPLED_IDS_PAD],
-                dtype=pl.INT32,
-                value=0,
-            )
-            pl.write(sampled_row, [0, 0], chunk_base + winning_offset)
-            finite_blocks = pl.row_min(pl.reshape(finite_lanes, [8, GREEDY_VOCAB_CHUNK // 8]))
-            finite_row = pl.cast(1, pl.INT32)
-            for lane in pl.unroll(8):
-                finite_row = pl.min(finite_row, pl.cast(pl.read(finite_blocks, [lane, 0]), pl.INT32))
-            pl.write(sampled_row, [0, SAMPLED_FINITE_COLUMN], finite_row)
-            sampled_ids[row : row + 1, :] = sampled_row
+            result = pl.tile.full([1, SAMPLED_IDS_PAD], dtype=pl.INT32, value=0)
+            pl.tile.write(result, [0, 0], winner)
+            pl.tile.write(result, [0, SAMPLED_FINITE_COLUMN], finite_flag)
+            pl.store(result, [row, 0], sampled_ids)
 
     return sampled_ids
 
@@ -469,7 +441,7 @@ def lm_head_with_sampling(
         done_epoch,
         completed_epochs,
     )
-    greedy_sample(logits, sampled_ids)
+    greedy_sample(logits, logit_row_indices, sampled_ids)
     return logits, sampled_ids
 
 
