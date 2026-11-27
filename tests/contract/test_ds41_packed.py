@@ -16,6 +16,7 @@ import torch
 
 from models.deepseek_v4_1_flash_a3 import config as c
 from models.deepseek_v4_1_flash_a3.host import prepare_prefill_inputs
+from models.deepseek_v4_1_flash_a3.orthrus_verify import cache_regions
 from models.deepseek_v4_1_flash_a3.packed import PackedSession
 from models.deepseek_v4_1_flash_a3.weights import ENGRAM_K
 
@@ -95,3 +96,115 @@ def test_packed_prefill_returns_completed_requests_and_expires_released_handles(
     assert completed[replacement].tolist() == [0, 44, 0]
     if not finish_b:
         assert completed[b].tolist() == [2, 24, 22]
+
+
+def _make_verify_target():
+    shape = (4, c.BLOCK_SIZE, 1, 1)
+    initial = {name: torch.zeros((sources, *shape), dtype=torch.uint8)
+               for name, sources in (
+                   ("window_cache", 2), ("window_scales", 2),
+                   ("compressed_cache", 4), ("compressed_scales", 4),
+                   ("index_cache", 4), ("index_scales", 4),
+               )}
+    initial["state_cache"] = torch.zeros((3, 2, 4, 2), dtype=torch.float32)
+    device = [{name: value.clone() for name, value in initial.items()} for _ in range(c.EP_SIZE)]
+    ranks = [{name: SimpleNamespace(data_ptr=value.data_ptr()) for name, value in banks.items()}
+             for banks in device]
+    def copy_from(dst, src, n, *, src_offset, worker_id):
+        ctypes.memmove(dst, src + src_offset, n)
+
+    def copy_to(dst, src, n, *, dst_offset, worker_id):
+        ctypes.memmove(dst + dst_offset, src, n)
+
+    history = {}
+    g = SimpleNamespace(host_cache=[initial] * c.EP_SIZE, ranks=[ranks],
+                        runtime=SimpleNamespace(copy_from=copy_from, copy_to=copy_to),
+                        engram=SimpleNamespace(history=history))
+    session = PackedSession(g, 2, 256, (128, 16))
+    calls = []
+
+    def dispatch(groups, index, capacity, *, sample_all=False, sample=True):
+        calls.append((sample_all, sample, [(record.handle.request_id, tuple(ids))
+                                           for group in groups for record, ids in group]))
+        result = {}
+        for group in groups:
+            for rec, ids in group:
+                start, end = rec.committed, rec.committed + len(ids)
+                rec.pages[:] = list(range(rec.handle.slot * 2, rec.handle.slot * 2 + (end + 127) // 128))
+                history[rec.handle] = (*history.get(rec.handle, ())[:start], *ids)
+                for rank in range(rec.handle.dp * c.TP_SIZE, (rec.handle.dp + 1) * c.TP_SIZE):
+                    for name, region in cache_regions(device[rank], start=start, end=end,
+                                                      base=rec.handle.slot * 2, slot=rec.handle.slot):
+                        region.fill_(end % 255)
+                if sample_all:
+                    result[rec.handle] = [t + 1 for t in ids]
+        return result
+
+    session._dispatch = dispatch
+    return session, device, calls
+
+
+@pytest.mark.parametrize("candidates,accepted", [((44, 45, 46, 47), 0), ((11, 12, 16, 17), 2),
+                                                  ((11, 12, 13, 14), 4)])
+def test_rejection_restores_pages_engram_and_ring(candidates, accepted):
+    session, device, calls = _make_verify_target()
+    first = session.admit("first", 0, 127)
+    other = session.admit("other", 0, 127)
+    session.advance_batch("prefill", [(first, [1] * 127)])
+    session.advance_batch("prefill", [(other, [2] * 127)])
+    expected, baseline, _ = _make_verify_target()
+    control = expected.admit("first", 0, 127)
+    sibling = expected.admit("other", 0, 127)
+    expected.advance_batch("prefill", [(control, [1] * 127)])
+    expected.advance_batch("prefill", [(sibling, [2] * 127)])
+    expected._advance(expected._group_queries(
+        1, [(control, (10, *candidates[:accepted])), (sibling, (30, 31))], verify=True,
+    )[1], 1, sample=False)
+    replies = session.verify_batch([(first, 10, candidates), (other, 30, (31,))])
+    assert replies[first].tokens == (*candidates[:accepted], 11 + accepted)
+    assert replies[first].accepted == accepted
+    assert replies[other].tokens == (31, 32)
+    assert session._lookup(first).committed == 128 + accepted
+    assert session._lookup(other).committed == 129
+    assert session.graphs.engram.history[first] == (*([1] * 127), 10, *candidates[:accepted])
+    assert all(torch.equal(value, baseline[rank][name])
+               for rank, banks in enumerate(device) for name, value in banks.items())
+    if accepted != len(candidates):
+        assert calls[-1] == (False, False, [("first", (10, *candidates[:accepted]))])
+
+
+def test_validation_is_non_mutating():
+    session, _, calls = _make_verify_target()
+    handle = session.admit("pending", 3, 2)
+    with pytest.raises(ValueError, match="completed Prefill"):
+        session.verify_batch([(handle, 1, (2,))])
+    assert not session.failed and not calls
+    session.advance_batch("prefill", [(handle, (3, 4))])
+    with pytest.raises(ValueError, match="artifact token capacity"):
+        session.verify_batch([(handle, 4, tuple(range(16)))])
+    assert not session.failed and session._lookup(handle).committed == 2
+
+
+def test_verify_checks_device_sample_against_finite_logits():
+    session, _, _ = _make_verify_target()
+    handle = session.admit("pending", 0, 2)
+    ids = torch.zeros((c.MAX_LOGIT_ROWS, c.SAMPLED_IDS_PAD), dtype=torch.int32)
+    logits = torch.zeros((c.MAX_LOGIT_ROWS, c.FLASH.vocab_size), dtype=torch.float32)
+    ids[:2, 0] = torch.tensor([8, 3])
+    logits[0, 8] = logits[1, 3] = 1
+    session.graphs.ranks.append([{
+        "sampled_ids": SimpleNamespace(data_ptr=ids.data_ptr()),
+        "logits": SimpleNamespace(data_ptr=logits.data_ptr()),
+    }])
+    def copy_from(dst, src, size, *, worker_id, src_offset=0):
+        ctypes.memmove(dst, src + src_offset, size)
+
+    session.graphs.runtime.copy_from = copy_from
+    rows = [(handle, 0, 0), (handle, 0, 1)]
+    assert session._verification_ids(rows) == {handle: [8, 3]}
+    logits[0, 9] = 2
+    with pytest.raises(RuntimeError, match="vocabulary argmax"):
+        session._verification_ids(rows)
+    logits[1, 7] = float("nan")
+    with pytest.raises(FloatingPointError, match="Nonfinite"):
+        session._verification_ids(rows)

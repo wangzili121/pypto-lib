@@ -11,10 +11,12 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from itertools import groupby
 
 import torch
 
 from . import config as C
+from .orthrus_verify import Verification, snapshot_verifier_cache
 from .utils import paged_slots, prepare_decode_inputs, window_metadata
 
 
@@ -47,6 +49,7 @@ class PackedSession:
         self._idle_values = {}
         self._active_dps = [set(), set()]
         self.failed = False
+        self._verify_output = None
         self._pages_per_slot = (context + C.BLOCK_SIZE - 1) // C.BLOCK_SIZE
 
     def _ready(self):
@@ -108,6 +111,11 @@ class PackedSession:
         if phase not in ("prefill", "decode"):
             raise ValueError("Expected prefill or decode")
         index = int(phase == "decode")
+        queries, groups = self._group_queries(index, queries)
+        result = self._advance(groups, index)
+        return {handle: result[handle] for handle, _ in queries if handle in result}
+
+    def _group_queries(self, index, queries, *, verify=False):
         capacity = self.capacities[index]
         groups = [[] for _ in range(C.DP_SIZE)]
         seen = set()
@@ -120,7 +128,7 @@ class PackedSession:
             if handle in seen or not tokens or any(type(t) is not int or not 0 <= t < C.FLASH.vocab_size for t in tokens):
                 raise ValueError("Invalid or repeated query")
             end = record.committed + len(tokens)
-            if index and (len(tokens) != 1 or record.committed < record.prompt_length):
+            if index and (record.committed < record.prompt_length or (not verify and len(tokens) != 1)):
                 raise ValueError("Decode requires completed Prefill and one new token")
             if end > self.context or (not index and end > record.prompt_length):
                 raise ValueError("Query exceeds the admitted history")
@@ -128,19 +136,63 @@ class PackedSession:
             seen.add(handle)
         if any(sum(len(ids) for _, ids in group) > capacity for group in groups):
             raise ValueError("Batch exceeds the artifact token capacity on a DP owner")
+        if verify and any(sum(len(ids) for _, ids in group) > C.MAX_LOGIT_ROWS for group in groups):
+            raise ValueError("Verification exceeds the sampled row capacity on a DP owner")
+        return queries, groups
+
+    def _advance(self, groups, index, *, sample_all=False, sample=True):
         # All admission errors above leave the session reusable. Failure during staging or execution
         # may have changed Engram history or device caches. Do not retry against that state.
         try:
-            result = self._dispatch(groups, index, capacity)
+            if sample_all or not sample:
+                result = self._dispatch(groups, index, self.capacities[index], sample_all=sample_all, sample=sample)
+            else:
+                result = self._dispatch(groups, index, self.capacities[index])
         except BaseException:
             self.failed = True
             raise
         for group in groups:
             for record, ids in group:
                 record.committed += len(ids)
-        return {handle: result[handle] for handle, _ in queries if handle in result}
+        return result
 
-    def _inputs(self, group, index, capacity):
+    def verify_batch(self, queries):
+        """Verify (handle, anchor, candidates) and commit only the consumed prefixes."""
+        self._ready()
+        inputs = [(handle, (anchor, *candidates)) for handle, anchor, candidates in queries]
+        _, groups = self._group_queries(1, inputs, verify=True)
+        records = [self._lookup(handle) for handle, _ in inputs]
+        saved = {record.handle: (record.committed, len(record.pages), self.graphs.engram.history.get(record.handle))
+                 for record in records}
+        try:
+            journals = {
+                record.handle: snapshot_verifier_cache(self.graphs, record, len(ids), self._pages_per_slot)
+                for group in groups for record, ids in group if len(ids) > 1
+            }
+            predictions = self._advance(groups, 1, sample_all=True)
+            results = {handle: Verification.resolve(ids[1:], predictions[handle]) for handle, ids in inputs}
+            replay = [[] for _ in range(C.DP_SIZE)]
+            for record, (_, ids) in zip(records, inputs, strict=True):
+                handle = record.handle
+                consumed = len(results[handle].tokens)
+                if consumed == len(ids):
+                    continue
+                journals[handle].restore()
+                record.committed, n_pages, history = saved[handle]
+                del record.pages[n_pages:]
+                if history is None:
+                    self.graphs.engram.history.pop(handle, None)
+                else:
+                    self.graphs.engram.history[handle] = history
+                replay[handle.dp].append((record, ids[:consumed]))
+            if any(replay):
+                self._advance(replay, 1, sample=False)
+        except BaseException:
+            self.failed = True
+            raise
+        return results
+
+    def _inputs(self, group, index, capacity, *, sample_all=False, sample=True):
         g = self.graphs
         # Prefill and Decode share the same packed positions, page maps and cache allocations.
         template = g.host_io["idle_inputs"][0]
@@ -169,7 +221,9 @@ class PackedSession:
             positions.extend(range(start, end))
             owners.extend([row] * len(tokens))
             lengths.append(len(ids))
-            if end >= record.prompt_length:
+            if sample_all:
+                sampled.extend((handle, row) for row in range(len(ids) - len(tokens), len(ids)))
+            elif sample and end >= record.prompt_length:
                 sampled.append((handle, len(ids) - 1))
         count = len(ids)
         values = dict(g.host_io["idle_inputs"][0 if not index else 1])
@@ -182,7 +236,7 @@ class PackedSession:
             out[:value.shape[0]] = value
             return out
         starts = torch.tensor([0, *lengths, *([count] * (self.slots - len(group)))], dtype=torch.int32)
-        rows = torch.full((16,), -1, dtype=torch.int32)
+        rows = torch.full((C.MAX_LOGIT_ROWS,), -1, dtype=torch.int32)
         for row, (_, source) in enumerate(sampled):
             rows[row] = source
         emb = g.weights.lookup_rows(torch.tensor(ids, dtype=torch.int64))
@@ -208,7 +262,7 @@ class PackedSession:
                           identity_rows=order, replay_rows=order)
         return values, sampled, count
 
-    def _dispatch(self, groups, index, capacity):
+    def _dispatch(self, groups, index, capacity, *, sample_all=False, sample=True):
         g = self.graphs
         selections = []
         with ThreadPoolExecutor(max_workers=C.TP_SIZE) as workers:
@@ -219,7 +273,7 @@ class PackedSession:
                 if not group and dp not in self._active_dps[index]:
                     continue
                 if group:
-                    values, sampled, count = self._inputs(group, index, capacity)
+                    values, sampled, count = self._inputs(group, index, capacity, sample_all=sample_all, sample=sample)
                 else:
                     if index not in self._idle_values:
                         self._idle_values[index] = self._inputs([], index, capacity)
@@ -241,6 +295,8 @@ class PackedSession:
         self._active_dps[index] = {dp for dp, group in enumerate(groups) if group}
         args = [g.arguments[index][name] for name in g.names[index]]
         g.runtime.run(g.programs[index], *args, config=g.config)
+        if sample_all:
+            return self._verification_ids(selections)
         result = {}
         for handle, rank, row in selections:
             logits = g.host_io["logits"][0]
@@ -248,6 +304,28 @@ class PackedSession:
             g.runtime.copy_from(logits.data_ptr(), dst.data_ptr, logits.nbytes, src_offset=row * logits.nbytes,
                                 worker_id=rank)
             result[handle] = logits.clone()
+        return result
+
+    def _verification_ids(self, selections):
+        g = self.graphs
+        if self._verify_output is None:
+            self._verify_output = (
+                torch.empty((C.MAX_LOGIT_ROWS, C.SAMPLED_IDS_PAD), dtype=torch.int32),
+                torch.empty((C.MAX_LOGIT_ROWS, C.FLASH.vocab_size), dtype=torch.float32),
+            )
+        result = {}
+        for rank, selection in groupby(selections, key=lambda entry: entry[1]):
+            entries = list(selection)
+            sampled, logits = (value[:len(entries)] for value in self._verify_output)
+            for name, value in (("sampled_ids", sampled), ("logits", logits)):
+                source = g.ranks[1][rank][name]
+                g.runtime.copy_from(value.data_ptr(), source.data_ptr, value.nbytes, worker_id=rank)
+            if not torch.isfinite(logits).all():
+                raise FloatingPointError("Nonfinite target verification logits")
+            if not torch.equal(logits.argmax(dim=1), sampled[:, 0]):
+                raise RuntimeError("Target verification sampler differs from the vocabulary argmax")
+            for (handle, _, _), token in zip(entries, sampled[:, 0].tolist(), strict=True):
+                result.setdefault(handle, []).append(token)
         return result
 
     def _upload_prefill_group(self, owner, values, workers):

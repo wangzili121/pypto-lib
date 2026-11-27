@@ -45,7 +45,10 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 from pypto.ir import DistributedConfig
 
-from .config import FLASH as M, TP_SIZE as CONFIG_TP_SIZE, DP_SIZE as CONFIG_DP_SIZE
+from .config import DP_SIZE as CONFIG_DP_SIZE
+from .config import FLASH as M
+from .config import MAX_LOGIT_ROWS, SAMPLED_IDS_PAD
+from .config import TP_SIZE as CONFIG_TP_SIZE
 from .hc import hc_head, golden_hc_collapse
 from .rmsnorm import rms_norm_tiled, golden_rms_norm_tiled
 
@@ -83,7 +86,6 @@ WORLD_SIZE = TP_SIZE * DP_SIZE
 VOCAB_PER_TP = VOCAB // TP_SIZE
 
 # Each TP group projects 4 owners x 16 output rows.
-MAX_LOGIT_ROWS = 16
 TEST_TOKENS = 16  # standalone fixture: hidden rows per card
 GROUP_LOGIT_ROWS = TP_SIZE * MAX_LOGIT_ROWS
 
@@ -105,7 +107,6 @@ GREEDY_VOCAB_CHUNK = 256
 GREEDY_NUM_VOCAB_CHUNKS = VOCAB // GREEDY_VOCAB_CHUNK
 GREEDY_CHUNK_PAD = 512
 GREEDY_TOPK = 16
-SAMPLED_IDS_PAD = 8
 
 # Combine blocks: one per vocabulary tile, including the tail. Workers can process
 # multiple blocks when the available AIV count is below the logical block count.

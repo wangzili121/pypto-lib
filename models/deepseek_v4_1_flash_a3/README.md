@@ -106,3 +106,26 @@ An intermediate prompt chunk yields no logits for that request. Omitted
 requests retain their pages and history. Release a finished or cancelled
 request after its dispatch returns. Reusing its ID creates a new handle.
 After a device or reset failure, close the session.
+
+### Target verification gate
+
+The packed target also supports `session.verify_batch([(handle, anchor, candidates)])`.
+Use it after Prefill when the anchor is pending. Each DP owner's total input
+rows, including one anchor per request, must fit the Decode and LM-head
+capacities. Each reply includes the accepted candidate count and emitted
+tokens. The final token in each reply is pending for the next dispatch.
+Verification validates finite logits and checks device greedy IDs against the
+full-vocabulary argmax. On rejection, it restores the touched device slices
+and Engram history, then commits the kept inputs through Decode.
+
+With a matched pair of freshly compiled artifacts, run the test across the
+physical page boundary on sixteen local A3 devices:
+
+```bash
+python -m models.deepseek_v4_1_flash_a3.validate_orthrus \
+  --checkpoint "$CHECKPOINT" --graphs "$GRAPH_DIR" --devices "$DEVICES" --width 8
+```
+
+The gate compares every accepted prefix length and the next Decode output
+with serial greedy Decode. It uses teacher-forced candidate tokens to exercise
+the verifier independently of head quality.
