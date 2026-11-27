@@ -97,6 +97,42 @@ def test_packed_prefill_returns_completed_requests_and_expires_released_handles(
         assert completed[b].tolist() == [2, 24, 22]
 
 
+def test_release_coalesces_owned_pages_and_preserves_neighbor_slots():
+    first_dp = c.TP_SIZE
+    calls = []
+    initial = {
+        "window_cache": torch.zeros((3, 9, 8), dtype=torch.uint8),
+        "state_cache": torch.zeros((2, 2, 8), dtype=torch.uint8),
+    }
+    active = {name: torch.ones_like(value) for name, value in initial.items()}
+    ranks = [{} for _ in range(c.EP_SIZE)]
+    ranks[first_dp] = {name: SimpleNamespace(data_ptr=value.data_ptr()) for name, value in active.items()}
+    host_cache = [{} for _ in ranks]
+    host_cache[first_dp] = initial
+
+    def copy_to(dst, src, size, *, worker_id, dst_offset):
+        calls.append((worker_id, size))
+        ctypes.memmove(dst + dst_offset, src, size)
+
+    graphs = SimpleNamespace(host_cache=host_cache, ranks=[ranks], host_io={}, engram=SimpleNamespace(history={}),
+                             runtime=SimpleNamespace(copy_to=copy_to))
+    session = PackedSession(graphs, 2, 512, (128, 16))
+    other = session.admit("other", 1, 2)
+    handle = session.admit("released", 1, 2)
+    record = session._lookup(handle)
+    record.pages.extend((4, 5, 6))
+    record.committed = 129
+    session.release(handle)
+    assert calls == [(first_dp, 24)] * 3 + [(first_dp, 8)] * 2
+    expected = torch.ones_like(active["window_cache"])
+    expected[:, 4:7].zero_()
+    assert torch.equal(active["window_cache"], expected)
+    assert torch.equal(active["state_cache"][:, 0], torch.ones_like(active["state_cache"][:, 0]))
+    assert not active["state_cache"][:, 1].any()
+    assert session._lookup(other).handle is other
+    assert session.admit("next", 1, 2).slot == handle.slot
+
+
 def _make_verify_target():
     history = {}
     graphs = SimpleNamespace(engram=SimpleNamespace(history=history), runtime=SimpleNamespace(), ranks=[])
@@ -137,7 +173,7 @@ def test_verify_commits_visible_prefix_without_replay(candidates, accepted):
         return torch.arange(first_row, first_row + count).unsqueeze(1)
 
     session._read_logits = read_teacher
-    teacher = {first: None, other: None}
+    teacher = {first: None, other: 1}
     replies = session.verify_batch([(first, 10, candidates), (other, 30, (31,))], teacher=teacher)
     assert replies[first].tokens == (*candidates[:accepted], 11 + accepted)
     assert replies[other].tokens == (31, 32)
@@ -145,7 +181,8 @@ def test_verify_commits_visible_prefix_without_replay(candidates, accepted):
     assert session._lookup(other).committed == 129
     assert session.graphs.engram.history[first] == (*([1] * 127), 10, *candidates[:accepted])
     assert calls[2:] == [(True, [("first", (10, *candidates)), ("other", (30, 31))])]
-    assert copies == [(0, 0, accepted + 1), (0, 5, 2)]
+    assert copies == [(0, 0, accepted + 1), (0, 5, 1)]
+    assert teacher[other][:, 0].tolist() == [5]
     assert teacher[first][:, 0].tolist() == list(range(accepted + 1))
     # A still-owned second page can have no committed rows yet. The next
     # Verify then starts at the correction token and overwrites rejected data.

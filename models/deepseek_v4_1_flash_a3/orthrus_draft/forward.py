@@ -14,6 +14,7 @@ from .attention_tape import (
     packed_wo_tape_shapes,
 )
 from .ffn_tape import make_packed_ffn_capture, packed_ffn_tape_shapes
+from .inputs import draft_engram_prefix_rows, make_draft_seed
 from .projections import make_packed_draft_output_tape
 from .attention import make_packed_draft_projection
 from .packed_indexer import make_packed_draft_indexer
@@ -29,12 +30,12 @@ def make_packed_draft_graph(pages, c1a_bucket, c2a_bucket, block, *, last_layers
     from .. import decode_fwd as native
     from ..moe import RECV_TILE
 
-    if block not in (16, 32):
-        raise ValueError("The whole-model draft graph supports K16 and K32")
-    capacity = block
+    if block not in (8, 16, 32):
+        raise ValueError("The whole-model draft graph supports K8, K16 and K32")
+    capacity = max(16, block)
     m = native.M
     ep, tp, layers = native.EP_SIZE, native.TP_SIZE, m.num_hidden_layers
-    if not 0 <= last_layers <= layers:
+    if not 0 <= last_layers <= layers or (block == 8 and last_layers):
         raise ValueError("Packed draft tape must cover a suffix of the model")
     hidden, mix, mix_width, mix_input = m.hidden_size, m.hc_mult, m.mix_hc, m.hc_dim
     dim, latent, heads = m.head_dim, m.q_lora_rank, native.LOCAL_H
@@ -42,12 +43,14 @@ def make_packed_draft_graph(pages, c1a_bucket, c2a_bucket, block, *, last_layers
     index_heads, index_dim, index_topk = m.index_n_heads, m.index_head_dim, m.index_topk
     index_count, kv_count = native.INDEX_SOURCE_COUNT, native.KV_SOURCE_COUNT
     inter, experts, all_experts = m.moe_intermediate_size, native.N_LOCAL_EXPERTS, native.N_EXPERTS
-    moe_rows, fanout = block, m.num_experts_per_tok
+    moe_rows, fanout = capacity, m.num_experts_per_tok
     signals, aux = native.SIGNAL_PAD, native.AUX_WIDTH
     recv_rows = ep * moe_rows * fanout + experts * RECV_TILE
     head_rows, local_vocab = native.MAX_LOGIT_ROWS, native.VOCAB_PER_TP
     group_logit_rows, sampled_pad, vocab = native.GROUP_LOGIT_ROWS, native.SAMPLED_IDS_PAD, m.vocab_size
     engram_k, engram_out = native.ENGRAM_K, native.KV_OUT
+    engram_prefix = draft_engram_prefix_rows(block)
+    expand_seed = make_draft_seed(block, capacity)
     tape_shapes = packed_ffn_tape_shapes(block, last_layers, tp, hidden, mix)
     tape_residual = tape_shapes["ffn_tape_residual"][0]
     tape_mixes = tape_shapes["ffn_tape_mixes"][0]
@@ -193,10 +196,12 @@ def make_packed_draft_graph(pages, c1a_bucket, c2a_bucket, block, *, last_layers
             delta = pl.create_tensor([block, hidden], dtype=pl.BF16)
             context = pl.create_tensor([block * heads, dim], dtype=pl.FP32)
             lse = pl.create_tensor([block * heads, 1], dtype=pl.FP32)
-            raw = pl.create_tensor([block, latent + dim], dtype=pl.BF16)
+            raw = pl.create_tensor([capacity, latent + dim], dtype=pl.BF16)
             profile = 0
             if layer >= 2:
                 profile = 1
+            output_cos = pl.slice(draft_cos[profile], [block, norm_span], [0, 0])
+            output_sin = pl.slice(draft_sin[profile], [block, norm_span], [0, 0])
             normed, low_rank, query, temporary = prepare(
                 x_hc, pre_mix, norm, q_a_kv, q_gamma, q_b, kv_gamma, draft_cos[profile], draft_sin[profile], raw,
             )
@@ -207,7 +212,7 @@ def make_packed_draft_graph(pages, c1a_bucket, c2a_bucket, block, *, last_layers
             if layer < 2:
                 swa(window, window_scales, window_lookup, window_rows, window_starts, window_spans,
                     window_bias, query, temporary, sink, zero_kv, context, lse)
-                project_wo(context, wo_a, wo_b, draft_cos[0], draft_sin[0], delta,
+                project_wo(context, wo_a, wo_b, output_cos, output_sin, delta,
                            attention_tape_wo_input, attention_tape_wo_latent, 1, capture_slot)
             else:
                 history_group = (layer - 2) // 6
@@ -247,14 +252,18 @@ def make_packed_draft_graph(pages, c1a_bucket, c2a_bucket, block, *, last_layers
                     window, window_scales, window_lookup, window_rows, window_starts, window_spans, window_bias,
                     bank, selected, lengths, mask, query, temporary, sink, zero_kv, context, lse,
                 )
-                project_wo(context, wo_a, wo_b, draft_cos[1], draft_sin[1], delta,
+                project_wo(context, wo_a, wo_b, output_cos, output_sin, delta,
                            attention_tape_wo_input, attention_tape_wo_latent, 0, capture_slot)
             if last_layers > 0:
-                save_core(normed, query, temporary, context, lse, selected, lengths,
+                active_normed = pl.slice(normed, [block, hidden], [0, 0])
+                active_low_rank = pl.slice(low_rank, [block, latent], [0, 0])
+                active_temporary = pl.slice(temporary, [block, dim], [0, 0])
+                active_raw = pl.slice(raw, [block, latent + dim], [0, 0])
+                save_core(active_normed, query, active_temporary, context, lse, selected, lengths,
                           attention_tape_normed, attention_tape_query, attention_tape_temporary,
                           attention_tape_context, attention_tape_lse, attention_tape_selection,
                           attention_tape_lengths, layer < 2, capture_slot)
-                save_qkv(low_rank, raw, attention_tape_q_normed, attention_tape_qkv_raw,
+                save_qkv(active_low_rank, active_raw, attention_tape_q_normed, attention_tape_qkv_raw,
                          rank == ffn_capture_owner, capture_slot)
             h_attention, pre_attention, ffn_input = post(
                 live_x, live_mix, delta, fn, scale, base, output_window, output_arrived, rank, epoch,
@@ -268,7 +277,9 @@ def make_packed_draft_graph(pages, c1a_bucket, c2a_bucket, block, *, last_layers
     def draft_rank(
         x_hc: pl.InOut[pl.Tensor[[capacity, mix, hidden], pl.FP32]],
         pre_mix: pl.InOut[pl.Tensor[[capacity, mix], pl.FP32]],
-        engram_rows: pl.Tensor[[2, block, engram_k], pl.BF16],
+        draft_embeddings: pl.Tensor[[2, hidden], pl.BF16],
+        draft_embedding_ids: pl.Tensor[[capacity], pl.INT64],
+        engram_prefix_rows: pl.Tensor[[2, engram_prefix, engram_k], pl.BF16],
         engram_wkv: pl.Tensor[[2, engram_k, engram_out], pl.BF16, pl.NZ],
         engram_weight: pl.Tensor[[2, mix, hidden], pl.FP32],
         engram_rotation: pl.Tensor[[hidden // 32, 32, 32], pl.FP32],
@@ -368,6 +379,8 @@ def make_packed_draft_graph(pages, c1a_bucket, c2a_bucket, block, *, last_layers
         count = pl.read(moe_num_tokens, [rank])
         source_mask = moe_source_mask(moe_num_tokens)
         lane, group = rank % tp, rank // tp * tp
+        engram_rows = pl.create_tensor([2, block, engram_k], dtype=pl.BF16)
+        x_hc, engram_rows = expand_seed(draft_embeddings, draft_embedding_ids, engram_prefix_rows, x_hc, engram_rows)
         live_x = pl.slice(x_hc, [block, mix, hidden], [0, 0, 0])
         live_mix = pl.slice(pre_mix, [block, mix], [0, 0])
         selected = pl.create_tensor([block, index_topk], dtype=pl.INT32)
@@ -452,7 +465,9 @@ def make_packed_draft_graph(pages, c1a_bucket, c2a_bucket, block, *, last_layers
     def draft_forward(
         x_hc: pl.InOut[pl.Tensor[[ep, capacity, mix, hidden], pl.FP32]],
         pre_mix: pl.InOut[pl.Tensor[[ep, capacity, mix], pl.FP32]],
-        engram_rows: pl.Tensor[[ep, 2, block, engram_k], pl.BF16],
+        draft_embeddings: pl.Tensor[[ep, 2, hidden], pl.BF16],
+        draft_embedding_ids: pl.Tensor[[ep, capacity], pl.INT64],
+        engram_rows: pl.Tensor[[ep, 2, engram_prefix, engram_k], pl.BF16],
         engram_wkv: pl.Tensor[[ep, 2, engram_k, engram_out], pl.BF16, pl.NZ],
         engram_weight: pl.Tensor[[ep, 2, mix, hidden], pl.FP32],
         engram_rotation: pl.Tensor[[ep, hidden // 32, 32, 32], pl.FP32],
@@ -567,7 +582,8 @@ def make_packed_draft_graph(pages, c1a_bucket, c2a_bucket, block, *, last_layers
                 head_logits = pld.window(head_logits_buf, [head_rows, vocab], dtype=pl.FP32)
                 head_logits_done = pld.window(head_logits_done_buf, [tp, 1], dtype=pl.INT32)
                 draft_rank(
-                    x_hc[rank], pre_mix[rank], engram_rows[rank], engram_wkv[rank], engram_weight[rank], engram_rotation[rank],
+                    x_hc[rank], pre_mix[rank], draft_embeddings[rank], draft_embedding_ids[rank],
+                    engram_rows[rank], engram_wkv[rank], engram_weight[rank], engram_rotation[rank],
                     hc_attn_fn[rank], hc_attn_scale[rank], hc_attn_base[rank], attn_norm_weight[rank],
                     draft_q_a_kv[rank], draft_q_gamma[rank], draft_q_b[rank], draft_kv_gamma[rank], draft_sink[rank],
                     draft_wo_a[rank], draft_wo_b[rank], draft_index_q[rank], draft_index_weight[rank],

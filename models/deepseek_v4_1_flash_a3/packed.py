@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from itertools import groupby
+from time import perf_counter
 
 import torch
 
@@ -51,6 +52,7 @@ class PackedSession:
         self.failed = False
         self.audit_logits = audit_logits
         self._verify_output = None
+        self.last_verify_seconds = {}
         self._pages_per_slot = (context + C.BLOCK_SIZE - 1) // C.BLOCK_SIZE
 
     def _ready(self):
@@ -84,18 +86,22 @@ class PackedSession:
         self._ready()
         record = self._lookup(handle)
         g = self.graphs
+        page_start = handle.slot * self._pages_per_slot
+        page_end = page_start + len(record.pages)
+
         def reset_rank(rank):
             for name, initial in g.host_cache[rank].items():
                 target = g.ranks[0][rank][name]
-                blocks = [handle.slot] if name == "state_cache" else record.pages
-                page_image = g.host_io.get("reset_" + name)
+                start, end = (handle.slot, handle.slot + 1) if name == "state_cache" else (page_start, page_end)
+                if start == end:
+                    continue
+                page_image = g.host_io.get("reset_" + name) if end - start == 1 else None
                 for source in range(initial.shape[0]):
-                    for block in blocks:
-                        region = initial[source, block]
-                        image = region if page_image is None else page_image
-                        offset = region.data_ptr() - initial.data_ptr()
-                        g.runtime.copy_to(target.data_ptr, image.data_ptr(), region.nbytes,
-                                          dst_offset=offset, worker_id=rank)
+                    region = initial[source, start:end]
+                    image = region if page_image is None else page_image
+                    offset = region.data_ptr() - initial.data_ptr()
+                    g.runtime.copy_to(target.data_ptr, image.data_ptr(), region.nbytes,
+                                      dst_offset=offset, worker_id=rank)
         try:
             owner = handle.dp * C.TP_SIZE
             with ThreadPoolExecutor(max_workers=C.TP_SIZE) as workers:
@@ -155,12 +161,13 @@ class PackedSession:
         return result
 
     def verify_batch(self, queries, *, teacher=None):
-        """Verify candidate blocks and optionally fill selected handles' committed teacher rows."""
+        """Verify blocks and replace each teacher row limit (or None) with committed logits."""
         self._ready()
         inputs = [(handle, (anchor, *candidates)) for handle, anchor, candidates in queries]
         _, groups = self._group_queries(1, inputs, verify=True)
         try:
             predictions = self._dispatch(groups, 1, self.capacities[1], sample_all=True)
+            verified = perf_counter()
             results = {handle: Verification.resolve(ids[1:], predictions[handle]) for handle, ids in inputs}
             for dp, group in enumerate(groups):
                 row = 0
@@ -168,7 +175,9 @@ class PackedSession:
                     handle = record.handle
                     consumed = len(results[handle].tokens)
                     if teacher is not None and handle in teacher:
-                        teacher[handle] = self._read_logits(dp * C.TP_SIZE, row, consumed)
+                        limit = teacher[handle]
+                        count = consumed if limit is None else min(consumed, limit)
+                        teacher[handle] = self._read_logits(dp * C.TP_SIZE, row, count)
                     record.committed += consumed
                     # Cache metadata only exposes the committed prefix. The
                     # C2A ring holds every row of this Verify, including the
@@ -180,6 +189,7 @@ class PackedSession:
         except BaseException:
             self.failed = True
             raise
+        self.last_verify_seconds["verify_commit_and_teacher"] = perf_counter() - verified
         return results
 
     def _inputs(self, group, index, capacity, *, sample_all=False):
@@ -257,6 +267,7 @@ class PackedSession:
     def _dispatch(self, groups, index, capacity, *, sample_all=False):
         g = self.graphs
         selections = []
+        preparing = perf_counter() if sample_all else 0.0
         with ThreadPoolExecutor(max_workers=C.TP_SIZE) as workers:
             for dp, group in enumerate(groups):
                 owner = dp * C.TP_SIZE
@@ -286,9 +297,16 @@ class PackedSession:
                     self._upload_prefill_group(owner, values, workers)
         self._active_dps[index] = {dp for dp, group in enumerate(groups) if group}
         args = [g.arguments[index][name] for name in g.names[index]]
+        submitted = perf_counter() if sample_all else 0.0
         g.runtime.run(g.programs[index], *args, config=g.config)
         if sample_all:
-            return self._verification_ids(selections)
+            completed = perf_counter()
+            ids = self._verification_ids(selections)
+            self.last_verify_seconds = dict(
+                verify_stage_and_upload=submitted - preparing, verify_graph=completed - submitted,
+                verify_id_readback=perf_counter() - completed,
+            )
+            return ids
         result = {}
         for handle, rank, row in selections:
             logits = g.host_io["logits"][0]

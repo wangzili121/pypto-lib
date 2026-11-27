@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 import json
 from pathlib import Path
+from time import perf_counter
 
 import torch
 
@@ -24,6 +25,7 @@ from .forward import make_packed_draft_graph
 from .head import bind_head
 from .history import packed_history_lookup
 from .indexer import INDEX_CAPACITIES
+from .inputs import draft_engram_prefix_rows
 from .packed_indexer import packed_index_controls
 
 
@@ -35,8 +37,10 @@ class DraftGeometry:
     last_layers: int = 0
 
     def __post_init__(self):
-        if self.block not in (16, 32) or not self.block <= self.context <= INDEX_CAPACITIES[-1] or self.slots <= 0:
+        if self.block not in (8, 16, 32) or not self.block <= self.context <= INDEX_CAPACITIES[-1] or self.slots <= 0:
             raise ValueError("Invalid A3 draft geometry")
+        if self.block == 8 and self.last_layers:
+            raise ValueError("K8 Draft currently supports frozen-head inference")
         if not 0 <= self.last_layers <= C.FLASH.num_hidden_layers - max(C.FLASH.engram_layer_ids):
             raise ValueError("The suffix must stop at or after the last Engram layer")
 
@@ -53,7 +57,7 @@ class DraftGeometry:
         draft = Path(__file__).parent
         base = target_manifest("decode", 16, self.context, slab_rows=16, request_slots=self.slots)
         return {
-            "format": "a3-orthrus-draft-v1", "block": self.block, "context": self.context, "slots": self.slots,
+            "format": "a3-orthrus-draft-v2", "block": self.block, "context": self.context, "slots": self.slots,
             "target": base,
             "last_layers": self.last_layers,
             "draft_sources": {p.name: sha256(p.read_bytes()).hexdigest() for p in sorted(draft.glob("*.py"))},
@@ -83,11 +87,10 @@ def make_draft_input_images(block, bucket):
     from ..replay import DecodeInputs
 
     capacity = max(16, block)
-    geometry = (FLASH.hc_mult, FLASH.hidden_size)
     template = {
-        "x_hc": torch.zeros((capacity, *geometry), dtype=torch.float32),
+        "draft_embeddings": torch.zeros((2, FLASH.hidden_size), dtype=torch.bfloat16),
         "pre_mix": torch.zeros((capacity, FLASH.hc_mult), dtype=torch.float32),
-        "engram_rows": torch.zeros((2, block, ENGRAM_K), dtype=torch.bfloat16),
+        "engram_rows": torch.zeros((2, draft_engram_prefix_rows(block), ENGRAM_K), dtype=torch.bfloat16),
         "draft_cos": torch.ones((2, capacity, FLASH.qk_rope_head_dim // 2), dtype=torch.float32),
         "draft_sin": torch.zeros((2, capacity, FLASH.qk_rope_head_dim // 2), dtype=torch.float32),
         "window_rows": torch.full((8, 16), -1, dtype=torch.int32),
@@ -103,13 +106,6 @@ def make_draft_input_images(block, bucket):
     }
     template["pre_mix"][:, 0] = 1
     return DecodeInputs(template)
-
-
-def draft_engram_prefix_rows(block):
-    from ..config import FLASH
-
-    # From this last row on, even the longest n-gram contains only mask tokens.
-    return min(block, 1 + FLASH.engram_max_ngram_size)
 
 
 @dataclass(frozen=True)
@@ -144,6 +140,7 @@ class ResidentDraft:
         self.block, self.pages, self.last_layers = geometry.block, geometry.pages, geometry.last_layers
         self.tp, self.world = C.TP_SIZE, C.EP_SIZE
         self.student = None
+        self.last_propose_seconds = {}
         self.inputs = make_draft_input_images(geometry.block, geometry.buckets[0])
         self.counts = torch.zeros(C.EP_SIZE, dtype=torch.int32).share_memory_()
         self.previous_owners = set()
@@ -165,12 +162,15 @@ class ResidentDraft:
             window_lookup=packed_history_lookup("fp8"),
             compressed_lookup=packed_history_lookup("fp4"),
             zero_kv=torch.zeros((C.BLOCK_SIZE, model.head_dim), dtype=torch.bfloat16),
+            draft_embedding_ids=torch.tensor([0] + [1] * (max(16, block) - 1), dtype=torch.int64),
         )
+        residual_shape = (max(16, block), model.hc_mult, model.hidden_size)
         for rank in range(C.EP_SIZE):
             target = g.ranks[0][rank] | g.ranks[1][rank]
             if g.host_cache[rank]["window_cache"].shape[1] != geometry.pages:
                 raise ValueError("Draft and target disagree on resident cache pages")
             banks = target | head_banks[rank] | self.inputs.bind(g.runtime, rank)
+            banks["x_hc"] = g.runtime.alloc_tensor(residual_shape, torch.float32, worker_id=rank)
             for name, tensor in constants.items():
                 banks[name] = g.runtime.alloc_tensor(tensor.shape, tensor.dtype, init=tensor, worker_id=rank)
             for name, (shape, dtype) in tapes.items():
@@ -179,6 +179,7 @@ class ResidentDraft:
             self.ranks.append(banks)
             if self.capture_inputs is not None and rank % C.TP_SIZE == 0:
                 capture = self.capture_inputs.bind(g.runtime, rank)
+                capture["x_hc"] = g.runtime.alloc_tensor(residual_shape, torch.float32, worker_id=rank)
                 capture["logits"] = g.runtime.alloc_tensor(
                     (C.MAX_LOGIT_ROWS, model.vocab_size), torch.float32, worker_id=rank,
                 )
@@ -206,7 +207,7 @@ class ResidentDraft:
     def _stage(self, handle, position, pages, anchor, candidates):
         block = self.geometry.block
         g = self.graphs
-        embeddings = g.weights.lookup_rows(torch.tensor([anchor, self.mask_token_id], dtype=torch.int64)).float()
+        embeddings = g.weights.lookup_rows(torch.tensor([anchor, self.mask_token_id], dtype=torch.int64))
         prefix = draft_engram_prefix_rows(block)
         provisional = [anchor] + [self.mask_token_id] * (prefix - 1)
         engram = g.engram.lookup(provisional, prefix, position, request_id=handle, commit=False)
@@ -214,13 +215,11 @@ class ResidentDraft:
         index = [packed_index_controls(pages, position, ratio, block, bucket=self.geometry.buckets[0])
                  for ratio in (1, 2)]
         for image in self.inputs.fields[1:]:
-            image["x_hc"][0].copy_(embeddings[0])
-            image["x_hc"][1:].copy_(embeddings[1])
+            image["draft_embeddings"].copy_(embeddings)
             image["pre_mix"].copy_(self.inputs.fields[0]["pre_mix"])
-            image["engram_rows"][:, :prefix].copy_(engram)
-            image["engram_rows"][:, prefix:].copy_(engram[:, -1:])
+            image["engram_rows"].copy_(engram)
             for name, table in zip(("draft_cos", "draft_sin"), g.rope_tables, strict=True):
-                image[name].copy_(table[:, position:position + block])
+                image[name][:, :block].copy_(table[:, position:position + block])
             for name, value in zip(("window_rows", "window_starts", "window_spans", "window_bias"), window, strict=True):
                 image[name].copy_(value)
             for family, (_, table, _, visible) in zip(("c1a", "c2a"), index, strict=True):
@@ -230,6 +229,7 @@ class ResidentDraft:
         indices[:candidates] = torch.arange(candidates, dtype=torch.int32)
 
     def propose(self, session, handle, anchor, candidates, *, capture_rows=0):
+        start = perf_counter()
         record = session._lookup(handle)
         block = self.geometry.block
         if not (0 < candidates <= C.MAX_LOGIT_ROWS and candidates < block
@@ -241,6 +241,7 @@ class ResidentDraft:
                              or not 1 <= capture_rows < block or capture_rows > C.MAX_LOGIT_ROWS):
             raise ValueError("Draft capture requires a vacant online tape and valid student row count")
         self._stage(handle, record.committed, record.pages, anchor, max(candidates, capture_rows))
+        staged = perf_counter()
         with ThreadPoolExecutor(max_workers=C.TP_SIZE) as workers:
             dirty = tuple(range(owner, owner + C.TP_SIZE))
             idle = tuple(rank for previous in self.previous_owners - {owner}
@@ -267,10 +268,17 @@ class ResidentDraft:
                 owner, record.committed, capture_rows, output["logits"],
                 FinalState(output["x_hc"], output["pre_mix"]), tapes, tuple(record.pages),
             )
+        submitted = perf_counter()
         g.runtime.run(self.program, *arguments, 1, config=g.config)
+        completed = perf_counter()
         sampled = self.sampled[:max(candidates, capture_rows)]
         source = self.ranks[owner]["sampled_ids"]
         g.runtime.copy_from(sampled.data_ptr(), source.data_ptr, sampled.nbytes, worker_id=owner)
         if not bool((sampled[:, C.SAMPLED_FINITE_COLUMN] == 1).all()):
             raise FloatingPointError("Nonfinite Orthrus draft logits")
-        return sampled[:candidates, 0].tolist()
+        tokens = sampled[:candidates, 0].tolist()
+        self.last_propose_seconds = dict(
+            draft_stage=staged - start, draft_upload_and_bind=submitted - staged,
+            draft_graph=completed - submitted, draft_readback=perf_counter() - completed,
+        )
+        return tokens

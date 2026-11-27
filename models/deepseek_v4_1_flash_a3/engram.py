@@ -413,14 +413,13 @@ class HostEngram:
         history = self.history.get(request_id, torch.empty(0, dtype=torch.int64))
         if isinstance(start_pos, bool) or not isinstance(start_pos, int) or not 0 <= start_pos <= history.numel():
             raise ValueError("Engram continuation requires all preceding token history")
-        compressed = torch.cat((history[:start_pos], self.token_map[ids]))
-        positions = torch.arange(start_pos, compressed.numel())
-        lookback = []
-        for shift in range(M.engram_max_ngram_size):
-            source = (positions - shift).clamp_min(0)
-            values = compressed[source]
-            lookback.append(torch.where(positions >= shift, values, self.pad_id))
-        tokens = torch.stack(lookback, dim=-1)
+        mapped = self.token_map[ids]
+        ngram = M.engram_max_ngram_size
+        tail_start = max(0, start_pos - ngram + 1)
+        tail = history[tail_start:start_pos]
+        padding = torch.full((ngram - 1 - tail.numel(),), self.pad_id, dtype=torch.int64)
+        window = torch.cat((padding, tail, mapped))
+        tokens = window.unfold(0, ngram, 1).flip(-1) if mapped.numel() else window.new_empty((0, ngram))
         products = tokens.unsqueeze(0) * self.multipliers.unsqueeze(1)
         rolling, hashes = products[..., 0], []
         for shift in range(1, M.engram_max_ngram_size):
@@ -429,7 +428,7 @@ class HostEngram:
             primes = self.primes[:, begin:begin + M.engram_n_heads].unsqueeze(1)
             hashes.append(rolling.unsqueeze(-1) % primes)
         if commit:
-            self.history[request_id] = compressed
+            self.history[request_id] = torch.cat((history[:start_pos], mapped))
         return torch.cat(hashes, dim=-1) + self.offsets.unsqueeze(1)
 
     def lookup(self, token_ids, capacity, start_pos=0, *, request_id=0, commit=True):
