@@ -229,56 +229,87 @@ class ResidentDraft:
         indices[:candidates] = torch.arange(candidates, dtype=torch.int32)
 
     def propose(self, session, handle, anchor, candidates, *, capture_rows=0):
+        capture = (handle, capture_rows) if capture_rows else None
+        return self.propose_batch(session, [(handle, anchor, candidates)], capture=capture)[handle]
+
+    def propose_batch(self, session, queries, *, capture=None):
+        """Draft one query per active DP group in one distributed forward."""
         start = perf_counter()
-        record = session._lookup(handle)
         block = self.geometry.block
-        if not (0 < candidates <= C.MAX_LOGIT_ROWS and candidates < block
-                and record.prompt_length <= record.committed <= self.geometry.context - block):
-            raise ValueError("Draft block or candidate count exceeds the resident request geometry")
         g = self.graphs
-        owner = handle.dp * C.TP_SIZE
-        if capture_rows and (self.student is not None or not self.last_layers
-                             or not 1 <= capture_rows < block or capture_rows > C.MAX_LOGIT_ROWS):
-            raise ValueError("Draft capture requires a vacant online tape and valid student row count")
-        self._stage(handle, record.committed, record.pages, anchor, max(candidates, capture_rows))
-        staged = perf_counter()
+        groups = {}
+        for handle, anchor, candidates in queries:
+            record = session._lookup(handle)
+            owner = handle.dp * C.TP_SIZE
+            if owner in groups:
+                raise ValueError("Draft expects at most one request per DP group")
+            if not (0 < candidates < block and candidates <= C.MAX_LOGIT_ROWS
+                    and record.prompt_length <= record.committed <= self.geometry.context - block):
+                raise ValueError("Draft block or candidate count exceeds the resident request geometry")
+            groups[owner] = (record, anchor, candidates)
+        if not groups:
+            raise ValueError("Empty draft dispatch")
+
+        capture_owner, capture_rows = -1, 0
+        if capture is not None:
+            handle, capture_rows = capture
+            capture_owner = handle.dp * C.TP_SIZE
+            if (capture_owner not in groups or groups[capture_owner][0].handle is not handle
+                    or self.student is not None or not self.last_layers
+                    or not 1 <= capture_rows < block or capture_rows > C.MAX_LOGIT_ROWS):
+                raise ValueError("Draft capture requires a vacant online tape and valid student row count")
+
+        stage_seconds = perf_counter() - start
+        owners = set(groups)
         with ThreadPoolExecutor(max_workers=C.TP_SIZE) as workers:
-            dirty = tuple(range(owner, owner + C.TP_SIZE))
-            idle = tuple(rank for previous in self.previous_owners - {owner}
-                         for rank in range(previous, previous + C.TP_SIZE))
-            list(workers.map(lambda rank: self.inputs.upload(g.runtime, rank, owner), (*dirty, *idle)))
-        self.previous_owners = {owner}
-        self.counts.zero_()
-        self.counts[owner:owner + C.TP_SIZE] = block
+            active = next(iter(groups))
+            idle = (rank for owner in self.previous_owners - owners for rank in range(owner, owner + C.TP_SIZE))
+            list(workers.map(lambda rank: self.inputs.upload(g.runtime, rank, active), idle))
+            self.counts.zero_()
+            for owner, (record, anchor, candidates) in groups.items():
+                mark = perf_counter()
+                rows = max(candidates, capture_rows) if owner == capture_owner else candidates
+                self._stage(record.handle, record.committed, record.pages, anchor, rows)
+                stage_seconds += perf_counter() - mark
+                ranks = range(owner, owner + C.TP_SIZE)
+                list(workers.map(lambda rank: self.inputs.upload(g.runtime, rank, owner), ranks))
+                self.counts[owner:owner + C.TP_SIZE] = block
+                if owner == capture_owner:
+                    self.capture_inputs.images[2].copy_(self.inputs.images[2])
+                    self.capture_inputs.upload(g.runtime, owner, owner)
+        self.previous_owners = owners
+
         arguments = self.arguments
-        output = self.ranks[owner]
-        if capture_rows:
-            output = self.capture_banks[owner]
-            self.capture_inputs.images[2].copy_(self.inputs.images[2])
-            self.capture_inputs.upload(g.runtime, owner, owner)
+        if capture is not None:
+            record = groups[capture_owner][0]
+            output = self.capture_banks[capture_owner]
             arguments = list(self.arguments)
-            arguments[self.capture_owner_index] = owner
+            arguments[self.capture_owner_index] = capture_owner
             for name, (idx, parameter) in self.capture_parameters.items():
-                shards = [output[name] if rank == owner else values[name] for rank, values in enumerate(self.ranks)]
+                shards = [output[name] if rank == capture_owner else values[name]
+                          for rank, values in enumerate(self.ranks)]
                 arguments[idx] = resident_graph_argument(shards, tuple(range(C.EP_SIZE)), parameter)
             tapes = {rank: {name: tensor for name, tensor in self.ranks[rank].items()
                             if name.startswith(("attention_tape_", "ffn_tape_"))}
-                     for rank in range(owner, owner + C.TP_SIZE)}
+                     for rank in range(capture_owner, capture_owner + C.TP_SIZE)}
             self.student = StudentCapture(
-                owner, record.committed, capture_rows, output["logits"],
+                capture_owner, record.committed, capture_rows, output["logits"],
                 FinalState(output["x_hc"], output["pre_mix"]), tapes, tuple(record.pages),
             )
         submitted = perf_counter()
         g.runtime.run(self.program, *arguments, 1, config=g.config)
         completed = perf_counter()
-        sampled = self.sampled[:max(candidates, capture_rows)]
-        source = self.ranks[owner]["sampled_ids"]
-        g.runtime.copy_from(sampled.data_ptr(), source.data_ptr, sampled.nbytes, worker_id=owner)
-        if not bool((sampled[:, C.SAMPLED_FINITE_COLUMN] == 1).all()):
-            raise FloatingPointError("Nonfinite Orthrus draft logits")
-        tokens = sampled[:candidates, 0].tolist()
+        proposals = {}
+        for owner, (record, _, candidates) in groups.items():
+            rows = max(candidates, capture_rows) if owner == capture_owner else candidates
+            sampled = self.sampled[:rows]
+            source = self.ranks[owner]["sampled_ids"]
+            g.runtime.copy_from(sampled.data_ptr(), source.data_ptr, sampled.nbytes, worker_id=owner)
+            if not bool((sampled[:, C.SAMPLED_FINITE_COLUMN] == 1).all()):
+                raise FloatingPointError("Nonfinite Orthrus draft logits")
+            proposals[record.handle] = sampled[:candidates, 0].tolist()
         self.last_propose_seconds = dict(
-            draft_stage=staged - start, draft_upload_and_bind=submitted - staged,
+            draft_stage=stage_seconds, draft_upload_and_bind=submitted - start - stage_seconds,
             draft_graph=completed - submitted, draft_readback=perf_counter() - completed,
         )
-        return tokens
+        return proposals

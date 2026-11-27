@@ -21,7 +21,8 @@ from models.deepseek_v4_1_flash_a3.weights import ENGRAM_K
 
 
 @pytest.mark.parametrize("finish_b", [True, False])
-def test_packed_prefill_returns_completed_requests_and_expires_released_handles(finish_b):
+@pytest.mark.parametrize("greedy_ids", [True, False])
+def test_packed_prefill_returns_completed_requests_and_expires_released_handles(finish_b, greedy_ids):
     capacity = c.BLOCK_SIZE
     context = 2 * c.BLOCK_SIZE
     slots = 2
@@ -37,17 +38,21 @@ def test_packed_prefill_returns_completed_requests_and_expires_released_handles(
     staging = {"prefill_" + name: torch.stack((value, value)) for name, value in inputs.items()}
     device_inputs = [{name: value.clone() for name, value in inputs.items()} for _ in range(c.TP_SIZE)]
     device_logits = torch.zeros(slots, 3, dtype=torch.float32)
+    device_ids = torch.zeros(c.MAX_LOGIT_ROWS, c.SAMPLED_IDS_PAD, dtype=torch.int32)
+    transfers = []
     initial_cache = torch.zeros(1, slots * context // capacity, capacity, dtype=torch.bfloat16)
     device_cache = initial_cache.clone()
     ranks = [{name: SimpleNamespace(data_ptr=field.data_ptr()) for name, field in image.items()}
              for image in device_inputs]
     ranks[0]["logits"] = SimpleNamespace(data_ptr=device_logits.data_ptr())
+    ranks[0]["sampled_ids"] = SimpleNamespace(data_ptr=device_ids.data_ptr())
     ranks[0]["window_cache"] = SimpleNamespace(data_ptr=device_cache.data_ptr())
 
     def copy_to(dst, src, size, *, worker_id, dst_offset=0):
         ctypes.memmove(dst + dst_offset, src, size)
 
     def copy_from(dst, src, size, *, worker_id, src_offset=0):
+        transfers.append(size)
         ctypes.memmove(dst, src + src_offset, size)
 
     def run(program, *, config):
@@ -58,6 +63,8 @@ def test_packed_prefill_returns_completed_requests_and_expires_released_handles(
                 device_logits[index, 0] = owner["position_ids"][0, row]
                 device_logits[index, 1] = owner["embedding"][row, 0]
                 device_logits[index, 2] = cache[owner["window_indices"][0, row, 0]]
+                device_ids[index, 0] = device_logits[index].argmax()
+                device_ids[index, c.SAMPLED_FINITE_COLUMN] = 1
         destinations = owner["window_slots"][0]
         active = destinations >= 0
         cache[destinations[active]] = owner["embedding"][active, 0]
@@ -79,11 +86,17 @@ def test_packed_prefill_returns_completed_requests_and_expires_released_handles(
     assert session.advance_batch("prefill", [(a, [11] * capacity)]) == {}
     with pytest.raises(ValueError, match="completed Prefill"):
         session.advance_batch("decode", [(a, [99])])
-    completed = session.advance_batch("prefill", [(a, [33]), (b, [22, 23])])
+    completed = session.advance_batch("prefill", [(a, [33]), (b, [22, 23])], greedy_ids=greedy_ids)
     assert list(completed) == ([a, b] if finish_b else [a])
-    assert completed[a].tolist() == [capacity, 33, 11]
-    if finish_b:
-        assert completed[b].tolist() == [1, 23, 0]
+    if greedy_ids:
+        assert transfers == [len(completed) * c.SAMPLED_IDS_PAD * 4]
+        assert completed[a] == 0
+        if finish_b:
+            assert completed[b] == 1
+    else:
+        assert completed[a].tolist() == [capacity, 33, 11]
+        if finish_b:
+            assert completed[b].tolist() == [1, 23, 0]
     session.release(a)
     replacement = session.admit("a", 0, 1)
     with pytest.raises(ValueError, match="Expired"):
@@ -139,7 +152,7 @@ def _make_verify_target():
     session = PackedSession(graphs, 2, 384, (128, 16))
     calls = []
 
-    def dispatch(groups, index, capacity, *, sample_all=False):
+    def dispatch(groups, index, capacity, *, sample_all=False, greedy_ids=False):
         calls.append((sample_all, [(rec.handle.request_id, tuple(ids))
                                    for group in groups for rec, ids in group]))
         predictions = {}
@@ -206,6 +219,58 @@ def test_validation_is_non_mutating():
     assert not session.failed and session._lookup(handle).committed == 2
 
 
+def test_draft_batches_distinct_owners_and_clears_departing_group():
+    from models.deepseek_v4_1_flash_a3.orthrus_draft.resident import ResidentDraft
+
+    target, _ = _make_verify_target()
+    first = target.admit("a", 0, 2)
+    other = target.admit("b", 2, 2)
+    for handle in (first, other):
+        target._lookup(handle).committed = 2
+
+    draft = ResidentDraft.__new__(ResidentDraft)
+    draft.geometry = SimpleNamespace(block=8, context=128)
+    draft.last_layers = 0
+    draft.program = object()
+    draft.arguments = []
+    draft.previous_owners = set()
+    draft.counts = torch.zeros(c.EP_SIZE, dtype=torch.int32)
+    draft.sampled = torch.empty((c.MAX_LOGIT_ROWS, c.SAMPLED_IDS_PAD), dtype=torch.int32)
+    output = torch.zeros((c.EP_SIZE, c.MAX_LOGIT_ROWS, c.SAMPLED_IDS_PAD), dtype=torch.int32)
+    draft.ranks = [{"sampled_ids": SimpleNamespace(data_ptr=row.data_ptr())} for row in output]
+    calls = []
+    staged = []
+    uploads = []
+
+    def stage(handle, position, pages, anchor, count):
+        staged.append((handle.dp, anchor, count))
+
+    def run(program, execute, *, config):
+        assert program is draft.program and execute == 1
+        calls.append(draft.counts.tolist())
+        for dp, anchor, count in staged:
+            output[dp * c.TP_SIZE, :count, 0] = anchor + torch.arange(count) + 1
+            output[dp * c.TP_SIZE, :count, c.SAMPLED_FINITE_COLUMN] = 1
+        staged.clear()
+
+    draft._stage = stage
+    draft.inputs = SimpleNamespace(upload=lambda _, rank, owner: uploads.append((rank, owner)))
+    draft.graphs = SimpleNamespace(
+        runtime=SimpleNamespace(run=run, copy_from=lambda dst, src, n, **_: ctypes.memmove(dst, src, n)),
+        config=None,
+    )
+    assert draft.propose_batch(target, [(first, 7, 3), (other, 23, 1)]) == {first: [8, 9, 10], other: [24]}
+    assert len(calls) == 1 and calls[0][::c.TP_SIZE] == [8, 0, 8, 0]
+    uploads.clear()
+    assert draft.propose(target, other, 9, 2) == [10, 11]
+    assert calls[1][::c.TP_SIZE] == [0, 0, 8, 0]
+    assert set(uploads) == {(rank, other.dp * c.TP_SIZE) for rank in (*range(4), *range(8, 12))}
+    duplicate = target.admit("c", 2, 2)
+    with pytest.raises(ValueError, match="one request per DP"):
+        draft.propose_batch(target, [(other, 9, 2), (duplicate, 19, 1)])
+    assert len(calls) == 2
+
+
 def test_decode_excludes_touched_pages_beyond_visible_prefix():
     session, _ = _make_verify_target()
     handle = session.admit("boundary", 0, 253)
@@ -252,16 +317,16 @@ def test_verify_compact_output_and_full_logits_audit():
 
     session.graphs.runtime.copy_from = copy_from
     rows = [(handle, 0, 0), (handle, 0, 1)]
-    assert session._verification_ids(rows) == {handle: [8, 3]}
+    assert session._read_sampled_ids(rows) == {handle: [8, 3]}
     assert transfers == [2 * c.SAMPLED_IDS_PAD * 4]
     ids[1, c.SAMPLED_FINITE_COLUMN] = 0
     with pytest.raises(FloatingPointError, match="Nonfinite"):
-        session._verification_ids(rows)
+        session._read_sampled_ids(rows)
     ids[1, c.SAMPLED_FINITE_COLUMN] = 1
     session.audit_logits = True
     logits[0, 9] = 2
     with pytest.raises(RuntimeError, match="vocabulary argmax"):
-        session._verification_ids(rows)
+        session._read_sampled_ids(rows)
     logits[1, 7] = float("nan")
     with pytest.raises(FloatingPointError, match="Nonfinite"):
-        session._verification_ids(rows)
+        session._read_sampled_ids(rows)
