@@ -402,8 +402,8 @@ class HostEngram:
             for layer in M.engram_layer_ids
         ])
 
-    def hash_ids(self, token_ids, start_pos=0, *, request_id=0):
-        """Return [layer, token, hash column] IDs and commit the current text history."""
+    def hash_ids(self, token_ids, start_pos=0, *, request_id=0, commit=True):
+        """Return [layer, token, hash column] IDs, optionally advancing request history."""
         ids = torch.as_tensor(token_ids, device="cpu")
         if ids.numel() and ids.dtype not in (torch.int32, torch.int64):
             raise ValueError("Engram token IDs must have an integer dtype")
@@ -428,19 +428,20 @@ class HostEngram:
             begin = (shift - 1) * M.engram_n_heads
             primes = self.primes[:, begin:begin + M.engram_n_heads].unsqueeze(1)
             hashes.append(rolling.unsqueeze(-1) % primes)
-        self.history[request_id] = compressed
+        if commit:
+            self.history[request_id] = compressed
         return torch.cat(hashes, dim=-1) + self.offsets.unsqueeze(1)
 
-    def lookup(self, token_ids, capacity, start_pos=0, *, request_id=0):
+    def lookup(self, token_ids, capacity, start_pos=0, *, request_id=0, commit=True):
         """Read current rows and group-32 FP32 scales into [2, capacity, 6144] BF16.
 
         Tables stay in host checkpoint files; only selected rows are read.
-        Unused token rows are zero-padded.
+        Unused token rows are zero-padded. Pass commit=False for speculative reads.
         """
 
         if len(token_ids) > capacity or capacity <= 0:
             raise ValueError("Engram rows must fit the current-token capacity")
-        hashes = self.hash_ids(token_ids, start_pos, request_id=request_id)
+        hashes = self.hash_ids(token_ids, start_pos, request_id=request_id, commit=commit)
         layers = len(M.engram_layer_ids)
         width = self.primes.shape[1] * M.engram_head_dim
         result = torch.zeros((layers, capacity, width), dtype=torch.bfloat16)
