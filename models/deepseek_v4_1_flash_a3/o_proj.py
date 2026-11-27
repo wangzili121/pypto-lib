@@ -140,9 +140,9 @@ gemm_bf16_native = make_gemm_bf16_native(k_subtile=0)
 prefill_bf16_native = make_gemm_bf16_native(k_subtile=PREFILL_BF16_K_SUBTILE)
 
 
-def make_native_project_output(*, prefill, b1_rotated):
+def make_native_project_output(*, prefill, b1_rotated, capture=False):
     @pl.jit.inline(auto_scope=False)
-    def project_output(
+    def project_into(
         attended: pl.Tensor[[T_DYN, LOCAL_H * HEAD_DIM], pl.BF16],
         wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.BF16, pl.NZ],
         wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.BF16, pl.NZ],
@@ -150,15 +150,16 @@ def make_native_project_output(*, prefill, b1_rotated):
         rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
         output: pl.Tensor[[T_DYN, D], pl.BF16],
         num_tokens: pl.Scalar[pl.INT32],
+        rotation_scratch: pl.Tensor[[T_DYN, LOCAL_H * HEAD_DIM], pl.BF16],
+        projected: pl.Tensor[[T_DYN, LOCAL_O_WIDTH], pl.BF16],
     ):
         """Apply inverse RoPE and grouped BF16 O-A/O-B projections. Prefill consumes attention scratch."""
-        tokens = pl.tensor.dim(output, 0)
         if prefill:
             rotated = rotate_output(attended, rope_cos, rope_sin, attended, num_tokens)
         elif b1_rotated:
             rotated = attended
         else:
-            rotated = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
+            rotated = rotation_scratch
             if num_tokens == 1:
                 rotated = rotate_decode_b1(attended, rope_cos, rope_sin, rotated, num_tokens)
             else:
@@ -166,7 +167,6 @@ def make_native_project_output(*, prefill, b1_rotated):
                     attended, rotated, rope_cos, rope_sin, 0, num_tokens,
                     LOCAL_H, HEAD_DIM, "inverse_rope_o", True, True,
                 )
-        projected = pl.create_tensor([tokens, LOCAL_O_WIDTH], dtype=pl.BF16)
         for group in pl.parallel(LOCAL_O_GROUPS):
             source_col = pl.cast(group * O_GROUP_IN, pl.INT32)
             output_col = pl.cast(group * O_LORA, pl.INT32)
@@ -218,12 +218,32 @@ def make_native_project_output(*, prefill, b1_rotated):
             )
         return output
 
+    if capture:
+        return project_into
+
+    @pl.jit.inline(auto_scope=False)
+    def project_output(
+        attended: pl.Tensor[[T_DYN, LOCAL_H * HEAD_DIM], pl.BF16],
+        wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.BF16, pl.NZ],
+        wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.BF16, pl.NZ],
+        rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
+        rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
+        output: pl.Tensor[[T_DYN, D], pl.BF16],
+        num_tokens: pl.Scalar[pl.INT32],
+    ):
+        tokens = pl.tensor.dim(output, 0)
+        rotation_scratch = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
+        projected = pl.create_tensor([tokens, LOCAL_O_WIDTH], dtype=pl.BF16)
+        return project_into(attended, wo_a, wo_b, rope_cos, rope_sin, output, num_tokens,
+                            rotation_scratch, projected)
+
     return project_output
 
 
 prefill_o_proj_nz = make_native_project_output(prefill=True, b1_rotated=False)
 _decode_o_proj_nz_rotated = make_native_project_output(prefill=False, b1_rotated=True)
 decode_o_proj_nz = make_native_project_output(prefill=False, b1_rotated=False)
+decode_o_proj_nz_capture = make_native_project_output(prefill=False, b1_rotated=False, capture=True)
 
 
 @pl.jit.inline(auto_scope=False)

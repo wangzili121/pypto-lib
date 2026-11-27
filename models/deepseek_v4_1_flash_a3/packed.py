@@ -140,12 +140,15 @@ class PackedSession:
             raise ValueError("Verification exceeds the sampled row capacity on a DP owner")
         return queries, groups
 
-    def _advance(self, groups, index, *, sample_all=False, sample=True):
+    def _advance(self, groups, index, *, sample_all=False, sample=True, teacher=None):
         # All admission errors above leave the session reusable. Failure during staging or execution
         # may have changed Engram history or device caches. Do not retry against that state.
         try:
             if sample_all or not sample:
-                result = self._dispatch(groups, index, self.capacities[index], sample_all=sample_all, sample=sample)
+                options = {"sample_all": sample_all, "sample": sample}
+                if teacher is not None:
+                    options["teacher"] = teacher
+                result = self._dispatch(groups, index, self.capacities[index], **options)
             else:
                 result = self._dispatch(groups, index, self.capacities[index])
         except BaseException:
@@ -156,8 +159,8 @@ class PackedSession:
                 record.committed += len(ids)
         return result
 
-    def verify_batch(self, queries):
-        """Verify (handle, anchor, candidates) and commit only the consumed prefixes."""
+    def verify_batch(self, queries, *, teacher=None):
+        """Verify candidate blocks and optionally fill selected handles' committed teacher rows."""
         self._ready()
         inputs = [(handle, (anchor, *candidates)) for handle, anchor, candidates in queries]
         _, groups = self._group_queries(1, inputs, verify=True)
@@ -169,12 +172,14 @@ class PackedSession:
                 record.handle: snapshot_verifier_cache(self.graphs, record, len(ids), self._pages_per_slot)
                 for group in groups for record, ids in group if len(ids) > 1
             }
-            predictions = self._advance(groups, 1, sample_all=True)
+            predictions = self._advance(groups, 1, sample_all=True, teacher=teacher)
             results = {handle: Verification.resolve(ids[1:], predictions[handle]) for handle, ids in inputs}
             replay = [[] for _ in range(C.DP_SIZE)]
             for record, (_, ids) in zip(records, inputs, strict=True):
                 handle = record.handle
                 consumed = len(results[handle].tokens)
+                if teacher is not None and handle in teacher:
+                    teacher[handle] = teacher[handle][:consumed]
                 if consumed == len(ids):
                     continue
                 journals[handle].restore()
@@ -262,7 +267,7 @@ class PackedSession:
                           identity_rows=order, replay_rows=order)
         return values, sampled, count
 
-    def _dispatch(self, groups, index, capacity, *, sample_all=False, sample=True):
+    def _dispatch(self, groups, index, capacity, *, sample_all=False, sample=True, teacher=None):
         g = self.graphs
         selections = []
         with ThreadPoolExecutor(max_workers=C.TP_SIZE) as workers:
@@ -296,7 +301,7 @@ class PackedSession:
         args = [g.arguments[index][name] for name in g.names[index]]
         g.runtime.run(g.programs[index], *args, config=g.config)
         if sample_all:
-            return self._verification_ids(selections)
+            return self._verification_ids(selections, teacher=teacher)
         result = {}
         for handle, rank, row in selections:
             logits = g.host_io["logits"][0]
@@ -306,7 +311,7 @@ class PackedSession:
             result[handle] = logits.clone()
         return result
 
-    def _verification_ids(self, selections):
+    def _verification_ids(self, selections, *, teacher=None):
         g = self.graphs
         if self._verify_output is None:
             self._verify_output = (
@@ -324,8 +329,11 @@ class PackedSession:
                 raise FloatingPointError("Nonfinite target verification logits")
             if not torch.equal(logits.argmax(dim=1), sampled[:, 0]):
                 raise RuntimeError("Target verification sampler differs from the vocabulary argmax")
-            for (handle, _, _), token in zip(entries, sampled[:, 0].tolist(), strict=True):
-                result.setdefault(handle, []).append(token)
+            for handle, positions in groupby(enumerate(entries), key=lambda item: item[1][0]):
+                rows = [offset for offset, _ in positions]
+                result[handle] = sampled[rows, 0].tolist()
+                if teacher is not None and handle in teacher:
+                    teacher[handle] = logits[rows]
         return result
 
     def _upload_prefill_group(self, owner, values, workers):

@@ -200,6 +200,7 @@ class ResidentGraphs:
     host_io: dict
     decode_inputs: DecodeInputs
     prefill_slab_rows: int
+    extra_programs: tuple = ()
 
     def reset(self):
         reset_caches(self.runtime, self.ranks, self.host_cache)
@@ -216,7 +217,7 @@ class ResidentGraphs:
 @contextmanager
 def open_resident_graphs(
     args, devices, weights, engram, memory, report, *,
-    prefill_slab_rows, selected_layers=None, load_start=None, request_slots=1,
+    prefill_slab_rows, selected_layers=None, load_start=None, request_slots=1, extra_program_dirs=(),
 ):
     """Load weights and register the two forward programs for the lifetime of a worker."""
     if load_start is None:
@@ -227,9 +228,14 @@ def open_resident_graphs(
     program_dirs = (args.runtime_dir, args.decode_runtime_dir)
     if args.profile_all_steps is not None:
         program_dirs = profile_program_dirs(args.profile_all_steps, program_dirs)
-    programs = [DistributedCompiledProgram.from_dir(path, backend_type=config.backend_type,
-                execution_mode=config.execution_mode, distributed_config=config.distributed_config)
-                for path in program_dirs]
+    def load_program(path):
+        return DistributedCompiledProgram.from_dir(
+            path, backend_type=config.backend_type, execution_mode=config.execution_mode,
+            distributed_config=config.distributed_config,
+        )
+
+    programs = [load_program(path) for path in program_dirs]
+    extra_programs = tuple(load_program(path) for path in extra_program_dirs)
     names = [[parameter.name.removesuffix("__ssa_v0") for parameter in program._get_metadata()[0]]
              for program in programs]
     prepare_windows = [phase_names[-1] == "execute_layers" for phase_names in names]
@@ -271,7 +277,7 @@ def open_resident_graphs(
                 template = prefill_template[name]
                 host_io["prefill_" + name] = torch.empty((2, *template.shape), dtype=template.dtype).share_memory_()
         worker = SwimlaneWorker if args.profile_all_steps is not None else DistributedWorker
-        with worker(programs, config, persistent=True, reset_persistent_windows=False,
+        with worker([*programs, *extra_programs], config, persistent=True, reset_persistent_windows=False,
                     inherited_host_tensors=[*counts.values(), *host_io.values(), decode_inputs.images]) as runtime:
             host_io["idle_inputs"] = tuple(
                 {name: template[name] for name in phase_names if name in template and name not in constants}
@@ -359,7 +365,7 @@ def open_resident_graphs(
 
             host_io["prefill_dirty_groups"] = ()
             yield ResidentGraphs(runtime, programs, arguments, names, ranks, weights, engram, host_cache,
-                                 rope_tables, config, host_io, decode_inputs, prefill_slab_rows)
+                                 rope_tables, config, host_io, decode_inputs, prefill_slab_rows, extra_programs)
     finally:
         torch.set_num_threads(saved_threads)
 
