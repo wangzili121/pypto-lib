@@ -214,6 +214,29 @@ class ResidentGraphs:
         )
 
 
+def preflight_programs(paths, devices):
+    """Assemble and register the shared-worker bundle on the host."""
+    from simpler.worker import Worker
+    from pypto.runtime.distributed_runner import _assemble_chip_callables
+
+    distributed = DistributedConfig(device_ids=list(devices), num_sub_workers=0)
+    with Worker(level=3, platform="a2a3", runtime="tensormap_and_ringbuffer", num_sub_workers=0,
+                device_ids=tuple(devices)) as worker:
+        counts = {}
+        for path in paths:
+            program = DistributedCompiledProgram.from_dir(
+                path, backend_type=BackendType.Ascend910B,
+                execution_mode=ExecutionMode.ONBOARD, distributed_config=distributed,
+            )
+            callables, runtime, sdma = _assemble_chip_callables(program)
+            if runtime != "tensormap_and_ringbuffer" or sdma:
+                raise ValueError(f"Incompatible resident chip runtime for {path}")
+            for name in callables:
+                worker.register(callables[name])
+            counts[str(path)] = len(callables)
+    return counts
+
+
 @contextmanager
 def open_resident_graphs(
     args, devices, weights, engram, memory, report, *,
