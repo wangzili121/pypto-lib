@@ -128,7 +128,7 @@ class FinalState:
 class ResidentDraft:
     """Propose one pending block per DP from the target's committed pages."""
 
-    def __init__(self, graphs, program, geometry, head, artifact):
+    def __init__(self, graphs, program, geometry, head, artifact, *, inputs, capture_inputs=None):
         from .attention_tape import (
             packed_attention_tape_shapes, packed_core_tape_shapes, packed_qkv_tape_shapes, packed_wo_tape_shapes,
         )
@@ -141,13 +141,14 @@ class ResidentDraft:
         self.tp, self.world = C.TP_SIZE, C.EP_SIZE
         self.student = None
         self.last_propose_seconds = {}
-        self.inputs = make_draft_input_images(geometry.block, geometry.buckets[0])
+        self.inputs = inputs
         self.counts = torch.zeros(C.EP_SIZE, dtype=torch.int32).share_memory_()
         self.previous_owners = set()
-        self.sampled = torch.empty((C.MAX_LOGIT_ROWS, C.SAMPLED_IDS_PAD), dtype=torch.int32)
+        # Draft and target consume IDs synchronously before the next dispatch.
+        self.sampled = g.host_io["packed_sampled_ids"]
         model, block = C.FLASH, geometry.block
         self.ranks = []
-        self.capture_inputs = make_draft_input_images(block, geometry.buckets[0]) if self.last_layers else None
+        self.capture_inputs = capture_inputs
         self.capture_banks = {}
         head_banks, manifest, self.resident_head_bytes = bind_head(g.runtime, head, C.EP_SIZE, C.TP_SIZE, artifact)
         self.mask_token_id = manifest["mask_token_id"]

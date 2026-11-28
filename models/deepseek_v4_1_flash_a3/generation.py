@@ -241,6 +241,7 @@ def preflight_programs(paths, devices):
 def open_resident_graphs(
     args, devices, weights, engram, memory, report, *,
     prefill_slab_rows, selected_layers=None, load_start=None, request_slots=1, extra_program_dirs=(),
+    inherited_host_tensors=(),
 ):
     """Load weights and register the two forward programs for the lifetime of a worker."""
     if load_start is None:
@@ -290,7 +291,9 @@ def open_resident_graphs(
         decode_inputs = DecodeInputs({name: value for name, value in decode_template.items()
                                       if name in names[1] and name not in constants})
         host_io = {"logits": torch.empty((args.max_new_tokens, M.vocab_size), dtype=torch.float32).share_memory_(),
-                   "sampled_ids": torch.empty(8, dtype=torch.int32).share_memory_()}
+                   "sampled_ids": torch.empty(8, dtype=torch.int32).share_memory_(),
+                   "packed_sampled_ids": torch.empty((C.MAX_LOGIT_ROWS, C.SAMPLED_IDS_PAD),
+                                                     dtype=torch.int32).share_memory_()}
         if request_slots > 1:
             # All blocks of a native cache start with the same payload or scale fill.
             for name, initial in initial_cache.items():
@@ -300,8 +303,9 @@ def open_resident_graphs(
                 template = prefill_template[name]
                 host_io["prefill_" + name] = torch.empty((2, *template.shape), dtype=template.dtype).share_memory_()
         worker = SwimlaneWorker if args.profile_all_steps is not None else DistributedWorker
+        host_tensors = [*counts.values(), *host_io.values(), decode_inputs.images, *inherited_host_tensors]
         with worker([*programs, *extra_programs], config, persistent=True, reset_persistent_windows=False,
-                    inherited_host_tensors=[*counts.values(), *host_io.values(), decode_inputs.images]) as runtime:
+                    inherited_host_tensors=host_tensors) as runtime:
             host_io["idle_inputs"] = tuple(
                 {name: template[name] for name in phase_names if name in template and name not in constants}
                 for template, phase_names in zip((prefill_template, decode_template), names, strict=True)

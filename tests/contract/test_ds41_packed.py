@@ -148,7 +148,7 @@ def test_release_coalesces_owned_pages_and_preserves_neighbor_slots():
 
 def _make_verify_target():
     history = {}
-    graphs = SimpleNamespace(engram=SimpleNamespace(history=history), runtime=SimpleNamespace(), ranks=[])
+    graphs = SimpleNamespace(engram=SimpleNamespace(history=history), runtime=SimpleNamespace(), ranks=[], host_io={})
     session = PackedSession(graphs, 2, 384, (128, 16))
     calls = []
 
@@ -297,10 +297,14 @@ def test_decode_excludes_touched_pages_beyond_visible_prefix():
     assert record.pages == [0, 1, 2]
 
 
-def test_verify_compact_output_and_full_logits_audit():
+@pytest.mark.parametrize("registered", (False, True))
+def test_verify_compact_output_and_full_logits_audit(registered):
     session, _ = _make_verify_target()
     handle = session.admit("pending", 0, 2)
     ids = torch.zeros((c.MAX_LOGIT_ROWS, c.SAMPLED_IDS_PAD), dtype=torch.int32)
+    if registered:
+        sampled = torch.empty_like(ids).share_memory_()
+        session.graphs.host_io["packed_sampled_ids"] = sampled
     logits = torch.zeros((c.MAX_LOGIT_ROWS, c.FLASH.vocab_size), dtype=torch.float32)
     ids[:2, 0] = torch.tensor([8, 3])
     ids[:2, c.SAMPLED_FINITE_COLUMN] = 1
@@ -318,6 +322,8 @@ def test_verify_compact_output_and_full_logits_audit():
     session.graphs.runtime.copy_from = copy_from
     rows = [(handle, 0, 0), (handle, 0, 1)]
     assert session._read_sampled_ids(rows) == {handle: [8, 3]}
+    if registered:
+        assert session._sampled_output is sampled
     assert transfers == [2 * c.SAMPLED_IDS_PAD * 4]
     ids[1, c.SAMPLED_FINITE_COLUMN] = 0
     with pytest.raises(FloatingPointError, match="Nonfinite"):

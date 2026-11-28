@@ -329,7 +329,9 @@ class PackedSession:
     def _read_sampled_ids(self, selections, *, index=1):
         g = self.graphs
         if self._sampled_output is None:
-            self._sampled_output = torch.empty((C.MAX_LOGIT_ROWS, C.SAMPLED_IDS_PAD), dtype=torch.int32)
+            self._sampled_output = g.host_io.get("packed_sampled_ids")
+            if self._sampled_output is None:
+                self._sampled_output = torch.empty((C.MAX_LOGIT_ROWS, C.SAMPLED_IDS_PAD), dtype=torch.int32)
         result = {}
         for rank, selection in groupby(selections, key=lambda entry: entry[1]):
             entries = list(selection)
