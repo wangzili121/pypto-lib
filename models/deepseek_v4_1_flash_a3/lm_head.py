@@ -101,7 +101,7 @@ FUSED_LM_HEAD_CORES = 24
 _REPEAT_CHOICES = (1, 2, 4)
 REPEAT: int = _parse_int_argv("--repeat") or 1
 
-GREEDY_VOCAB_TILE = 1280
+GREEDY_VOCAB_TILE = 5120
 GREEDY_REDUCE_ROWS = 8
 GREEDY_REDUCE_TILE = GREEDY_VOCAB_TILE // GREEDY_REDUCE_ROWS
 GREEDY_INVALID_INDEX = float(VOCAB)
@@ -372,7 +372,9 @@ def greedy_sample(
                 best_scores = pl.tile.full([1, GREEDY_VOCAB_TILE], dtype=pl.FP32, value=-FP32_MAX)
                 finite_lanes = pl.tile.full([1, GREEDY_VOCAB_TILE], dtype=pl.FP32, value=1.0)
                 # Strict comparisons retain the earliest winning index in each lane.
-                for column in pl.range(0, VOCAB, GREEDY_VOCAB_TILE):
+                for start in pl.range(0, VOCAB, GREEDY_VOCAB_TILE):
+                    # Overlap the last tile to keep all vector loads in bounds.
+                    column = pl.min(start, VOCAB - GREEDY_VOCAB_TILE)
                     scores = pl.load(logits, [row, column], [1, GREEDY_VOCAB_TILE])
                     finite = pl.tile.cmps(pl.abs(scores), FP32_MAX, cmp_type=3)
                     finite_lanes = pl.tile.select(finite, finite_lanes, 0.0)
