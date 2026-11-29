@@ -25,16 +25,14 @@ def make_packed_shared_expert_vjp(rows, hidden, intermediate, limit, *, inline=F
         blocks = target_width // nt
 
         @pl.jit.inline(auto_scope=False)
-        def project(gradient: pl.Tensor, weight: pl.Tensor, scale: pl.Tensor, output: pl.Tensor):
+        def project(gradient: pl.Tensor, weight: pl.Tensor, output: pl.Tensor):
             with pl.spmd(rows // 16 * blocks, name_hint=hint):
                 replay_task = pl.tile.get_block_idx()
                 replay_row, replay_col = replay_task // blocks * 16, replay_task % blocks * nt
                 acc = pl.create_tensor([16, nt], dtype=pl.FP32)
                 for step in pl.range(source_width // kt):
                     begin = step * kt
-                    dy = pl.slice(gradient, [16, kt], [replay_row, begin])
-                    factors = pl.slice(scale, [1, kt], [0, begin])
-                    lhs = pl.cast(pl.col_expand_mul(dy, factors), pl.BF16, mode="rint")
+                    lhs = gradient[replay_row:replay_row + 16, begin:begin + kt]
                     tile = pl.create_tensor([nt, kt], dtype=pl.BF16)
                     for part in pl.range(kt // c0):
                         base = (begin // c0 + part) * target_width + replay_col
@@ -84,9 +82,21 @@ def make_packed_shared_expert_vjp(rows, hidden, intermediate, limit, *, inline=F
             rounded = pl.col_expand_mul(pl.row_expand_mul(pl.cast(acc, pl.FP32), x_scale), w_scale)
             gate_up[replay_row:replay_row + 16, replay_col:replay_col + c0] = pl.cast(rounded, pl.BF16, mode="rint")
 
+        scaled_dy = pl.create_tensor([rows, hidden], dtype=pl.BF16)
+        scale_tasks = rows // 16 * (hidden // 128)
+        scale_workers = pl.min(scale_tasks, pl.system.available_aiv_count())
+        for worker in pl.spmd(scale_workers, name_hint="orthrus_shared_down_grad_scale"):
+            for task in pl.range(worker, scale_tasks, scale_workers):
+                row = task // (hidden // 128) * 16
+                col = task % (hidden // 128) * 128
+                gradient = dy[row:row + 16, col:col + 128]
+                factors = s2[:, col:col + 128]
+                scaled_dy[row:row + 16, col:col + 128] = pl.cast(
+                    pl.col_expand_mul(gradient, factors), pl.BF16, mode="rint",
+                )
         grad_hidden = pl.create_tensor([rows, intermediate], dtype=pl.FP32)
-        down_vjp(dy, w2, s2, grad_hidden)
-        grad_paired = pl.create_tensor([rows, paired], dtype=pl.FP32)
+        down_vjp(scaled_dy, w2, grad_hidden)
+        grad_paired = pl.create_tensor([rows, paired], dtype=pl.BF16)
         with pl.spmd(rows * (intermediate // panel), name_hint="orthrus_shared_swiglu_vjp"):
             task = pl.tile.get_block_idx()
             row, col = task // (intermediate // panel), task % (intermediate // panel) * panel
@@ -106,9 +116,13 @@ def make_packed_shared_expert_vjp(rows, hidden, intermediate, limit, *, inline=F
                                    pl.add(pl.neg(pl.cmp(up_raw, limit, cmp_type=4)), 1.))
                 dgate = pl.mul(pl.mul(pl.mul(grad, up), dsilu), active_gate)
                 dup = pl.mul(pl.mul(grad, silu), active_up)
-            grad_paired[row:row + 1, 2 * col:2 * col + panel] = dgate
-            grad_paired[row:row + 1, 2 * col + panel:2 * col + 2 * panel] = dup
-        paired_vjp(grad_paired, w13, scales, dx)
+            grad_paired[row:row + 1, 2 * col:2 * col + panel] = pl.cast(
+                pl.mul(dgate, s1[:, col:col + panel]), pl.BF16, mode="rint",
+            )
+            grad_paired[row:row + 1, 2 * col + panel:2 * col + 2 * panel] = pl.cast(
+                pl.mul(dup, s3[:, col:col + panel]), pl.BF16, mode="rint",
+            )
+        paired_vjp(grad_paired, w13, dx)
         return dx
 
     if inline:

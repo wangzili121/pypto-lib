@@ -9,6 +9,7 @@
 """Serving contract for packed A3 requests."""
 
 import ctypes
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -22,7 +23,10 @@ from models.deepseek_v4_1_flash_a3.weights import ENGRAM_K
 
 @pytest.mark.parametrize("finish_b", [True, False])
 @pytest.mark.parametrize("greedy_ids", [True, False])
-def test_packed_prefill_returns_completed_requests_and_expires_released_handles(finish_b, greedy_ids):
+@pytest.mark.parametrize("reuse_upload_pool", [True, False])
+def test_packed_prefill_returns_completed_requests_and_expires_released_handles(
+    finish_b, greedy_ids, reuse_upload_pool, request,
+):
     capacity = c.BLOCK_SIZE
     context = 2 * c.BLOCK_SIZE
     slots = 2
@@ -80,7 +84,10 @@ def test_packed_prefill_returns_completed_requests_and_expires_released_handles(
         engram=SimpleNamespace(lookup=lambda ids, n, offset, **kw: torch.zeros(2, n, ENGRAM_K), history={}),
         programs=("prefill",), arguments=({},), names=((),), config=None,
     )
-    session = PackedSession(graphs, slots, context, (capacity, 16))
+    uploads = ThreadPoolExecutor(max_workers=c.TP_SIZE) if reuse_upload_pool else None
+    if uploads is not None:
+        request.addfinalizer(uploads.shutdown)
+    session = PackedSession(graphs, slots, context, (capacity, 16), upload_workers=uploads)
     a = session.admit("a", 0, capacity + 1)
     b = session.admit("b", 0, 2 if finish_b else 3)
     assert session.advance_batch("prefill", [(a, [11] * capacity)]) == {}
@@ -219,7 +226,7 @@ def test_validation_is_non_mutating():
     assert not session.failed and session._lookup(handle).committed == 2
 
 
-def test_draft_batches_distinct_owners_and_clears_departing_group():
+def test_draft_batches_distinct_owners_and_clears_departing_group(request):
     from models.deepseek_v4_1_flash_a3.orthrus_draft.resident import ResidentDraft
 
     target, _ = _make_verify_target()
@@ -259,6 +266,9 @@ def test_draft_batches_distinct_owners_and_clears_departing_group():
         runtime=SimpleNamespace(run=run, copy_from=lambda dst, src, n, **_: ctypes.memmove(dst, src, n)),
         config=None,
     )
+    draft.runtime = draft.graphs.runtime
+    draft.upload_workers = ThreadPoolExecutor(max_workers=c.TP_SIZE)
+    request.addfinalizer(draft.upload_workers.shutdown)
     assert draft.propose_batch(target, [(first, 7, 3), (other, 23, 1)]) == {first: [8, 9, 10], other: [24]}
     assert len(calls) == 1 and calls[0][::c.TP_SIZE] == [8, 0, 8, 0]
     uploads.clear()

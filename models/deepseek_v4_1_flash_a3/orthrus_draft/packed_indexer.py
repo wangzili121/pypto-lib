@@ -52,7 +52,7 @@ def make_packed_draft_indexer(physical_pages, bucket, ratio, block_size, *, tabl
     import pypto.language as pl
     from ..config import FLASH, INDEX_CACHE_GROUP
     from ..decode_indexer import (
-        _write_c2a_short_topk, project_index_weights, quantize_index_query,
+        project_index_weights, quantize_index_query,
         score_c2a_full, score_full, select_c2a_index_topk, select_index_topk,
     )
     from ..gemm import gemm_bf16_to_bf16
@@ -68,6 +68,20 @@ def make_packed_draft_indexer(physical_pages, bucket, ratio, block_size, *, tabl
     scale_width = index_width // INDEX_CACHE_GROUP
     short = bucket <= TOPK
     c2a = ratio == 2
+
+    @pl.jit.inline(auto_scope=False)
+    def pack_lengths(
+        counts: pl.Tensor[[block_size, 8], pl.INT32],
+        lengths: pl.Tensor[[block_size], pl.INT32],
+        ready: pl.Scalar[pl.TASK_ID],
+    ):
+        result_lengths = pl.reshape(lengths, [1, block_size])
+        with pl.spmd(block_size // 8, name_hint="orthrus_index_lengths", deps=[ready]):
+            begin = pl.tile.get_block_idx() * 8
+            values = pl.tile.full([1, 8], dtype=pl.INT32, value=0)
+            for lane in pl.range(8):
+                pl.tile.write(values, [0, lane], pl.read(counts, [begin + lane, 0]))
+            pl.store(values, [0, begin], result_lengths)
 
     @pl.jit
     def select(
@@ -86,13 +100,38 @@ def make_packed_draft_indexer(physical_pages, bucket, ratio, block_size, *, tabl
         lengths: pl.Out[pl.Tensor[[block_size], pl.INT32]],
         bias: pl.Out[pl.Tensor[[block_size, TOPK], pl.FP32]],
     ):
-        selected = pl.create_tensor([capacity, TOPK], dtype=pl.INT32)
+        counts = pl.create_tensor([block_size, 8], dtype=pl.INT32)
         if short:
-            # Every committed row fits in Top-K. No projection or scores needed.
-            with pl.spmd(block_size, name_hint="orthrus_short_index") as selected_ready:
+            with pl.spmd(block_size, name_hint="orthrus_short_index") as masked:
                 token = pl.tile.get_block_idx()
-                _write_c2a_short_topk(table, request_ids, visible, rows, token)
+                length = pl.read(visible, [token])
+                request = pl.cast(pl.read(request_ids, [token]), pl.INDEX)
+                lanes = pl.tile.arange(0, [1, WINDOW], dtype=pl.INT32)
+                offsets = pl.cast(lanes, pl.FP32)
+                invalid_rows = pl.tile.full([1, WINDOW], dtype=pl.INT32, value=-1)
+                invalid_bias = pl.tile.full([1, WINDOW], dtype=pl.FP32, value=-1e30)
+                valid_bias = pl.tile.full([1, WINDOW], dtype=pl.FP32, value=0.)
+                short_count = pl.cast(0, pl.INT32)
+                for page_start in pl.range(0, TOPK, WINDOW):
+                    physical_rows = invalid_rows
+                    page_bias = invalid_bias
+                    if page_start < length:
+                        page = pl.read(table, [request, page_start // WINDOW])
+                        if page >= 0:
+                            live = pl.min(WINDOW, length - page_start)
+                            valid_lanes = pl.tile.cmps(offsets, pl.cast(pl.cast(live, pl.INT32), pl.FP32), cmp_type=2)
+                            physical = pl.add(lanes, pl.cast(page * WINDOW, pl.INT32))
+                            physical_rows = pl.tile.select(valid_lanes, physical, invalid_rows)
+                            page_bias = pl.tile.select(valid_lanes, valid_bias, invalid_bias)
+                            short_count = short_count + pl.cast(live, pl.INT32)
+                    pl.store(physical_rows, [token, page_start], rows)
+                    pl.store(page_bias, [token, page_start], bias)
+                short_packed = pl.tile.full([1, 8], dtype=pl.INT32, value=0)
+                pl.tile.write(short_packed, [0, 0], short_count)
+                pl.store(short_packed, [token, 0], counts)
+            pack_lengths(counts, lengths, masked)
         else:
+            selected = pl.create_tensor([capacity, TOPK], dtype=pl.INT32)
             start = pl.system.task_dummy(deps=[])
             projected = pl.create_tensor([capacity, index_width], dtype=pl.BF16)
             projected, projected_ready = gemm_bf16_to_bf16(
@@ -120,37 +159,26 @@ def make_packed_draft_indexer(physical_pages, bucket, ratio, block_size, *, tabl
                 )
                 selected_ready = select_index_topk(scores, table, request_ids, selected, block_size, scores_ready)
 
-        counts = pl.create_tensor([block_size, 8], dtype=pl.INT32)
-        with pl.spmd(block_size, name_hint="orthrus_index_mask", deps=[selected_ready]) as masked:
-            token = pl.tile.get_block_idx()
-            if short:
-                indices = pl.load(rows, [token, 0], [1, TOPK])
-            else:
+            with pl.spmd(block_size, name_hint="orthrus_index_mask", deps=[selected_ready]) as masked:
+                token = pl.tile.get_block_idx()
                 indices = pl.load(selected, [token, 0], [1, TOPK])
-            valid = pl.tile.cmps(pl.cast(indices, pl.FP32), -1.0, cmp_type=4)
-            zeros = pl.tile.full([1, TOPK], dtype=pl.FP32, value=0)
-            invalid = pl.tile.full([1, TOPK], dtype=pl.FP32, value=-1e30)
-            mask = pl.tile.select(valid, zeros, invalid)
-            ones = pl.tile.full([1, TOPK], dtype=pl.FP32, value=1)
-            items = pl.reshape(pl.tile.select(valid, ones, zeros), [8, TOPK // 8])
-            scratch = pl.create_tile([8, TOPK // 8], dtype=pl.FP32)
-            partials = pl.reshape(pl.row_sum(items, tmp_tile=scratch), [1, 8])
-            total = pl.tile.read(partials, [0, 0])
-            for lane in pl.unroll(1, 8):
-                total = total + pl.tile.read(partials, [0, lane])
-            packed = pl.tile.full([1, 8], dtype=pl.INT32, value=0)
-            pl.tile.write(packed, [0, 0], pl.cast(total, pl.INT32))
-            if not short:
+                valid = pl.tile.cmps(pl.cast(indices, pl.FP32), -1.0, cmp_type=4)
+                zeros = pl.tile.full([1, TOPK], dtype=pl.FP32, value=0)
+                invalid = pl.tile.full([1, TOPK], dtype=pl.FP32, value=-1e30)
+                mask = pl.tile.select(valid, zeros, invalid)
+                ones = pl.tile.full([1, TOPK], dtype=pl.FP32, value=1)
+                items = pl.reshape(pl.tile.select(valid, ones, zeros), [8, TOPK // 8])
+                scratch = pl.create_tile([8, TOPK // 8], dtype=pl.FP32)
+                partials = pl.reshape(pl.row_sum(items, tmp_tile=scratch), [1, 8])
+                total = pl.tile.read(partials, [0, 0])
+                for lane in pl.unroll(1, 8):
+                    total = total + pl.tile.read(partials, [0, lane])
+                packed = pl.tile.full([1, 8], dtype=pl.INT32, value=0)
+                pl.tile.write(packed, [0, 0], pl.cast(total, pl.INT32))
                 pl.store(indices, [token, 0], rows)
-            pl.store(mask, [token, 0], bias)
-            pl.store(packed, [token, 0], counts)
-        result_lengths = pl.reshape(lengths, [1, block_size])
-        with pl.spmd(block_size // 8, name_hint="orthrus_index_lengths", deps=[masked]):
-            begin = pl.tile.get_block_idx() * 8
-            values = pl.tile.full([1, 8], dtype=pl.INT32, value=0)
-            for lane in pl.range(8):
-                pl.tile.write(values, [0, lane], pl.read(counts, [begin + lane, 0]))
-            pl.store(values, [0, begin], result_lengths)
+                pl.store(mask, [token, 0], bias)
+                pl.store(packed, [token, 0], counts)
+            pack_lengths(counts, lengths, masked)
         return rows, lengths, bias
 
     return select

@@ -8,8 +8,8 @@
 # -----------------------------------------------------------------------------------------------------------
 """Execute caller-selected batches on the resident A3 Prefill and Decode graphs."""
 
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from itertools import groupby
 from time import perf_counter
@@ -41,7 +41,7 @@ class _History:
 class PackedSession:
     """A synchronous execution context for one scheduler thread."""
 
-    def __init__(self, graphs, slots, context, capacities, *, audit_logits=False):
+    def __init__(self, graphs, slots, context, capacities, *, audit_logits=False, upload_workers=None):
         self.graphs = graphs
         self.slots = slots
         self.context = context
@@ -51,6 +51,7 @@ class PackedSession:
         self._active_dps = [set(), set()]
         self.failed = False
         self.audit_logits = audit_logits
+        self.upload_workers = upload_workers
         self._sampled_output = None
         self.last_verify_seconds = {}
         self._pages_per_slot = (context + C.BLOCK_SIZE - 1) // C.BLOCK_SIZE
@@ -81,6 +82,19 @@ class PackedSession:
             raise ValueError("Expired or foreign request handle")
         return record
 
+    def _upload_pool(self):
+        if self.upload_workers is None:
+            return ThreadPoolExecutor(max_workers=C.TP_SIZE)
+        return nullcontext(self.upload_workers)
+
+    @staticmethod
+    def _copy_ranks(workers, copy, ranks):
+        transfers = [workers.submit(copy, rank) for rank in ranks]
+        # Finish every transfer before reusing its staging buffer or closing the worker.
+        wait(transfers)
+        for transfer in transfers:
+            transfer.result()
+
     def release(self, handle):
         """Finish or cancel one request after its last synchronous dispatch."""
         self._ready()
@@ -104,8 +118,8 @@ class PackedSession:
                                       dst_offset=offset, worker_id=rank)
         try:
             owner = handle.dp * C.TP_SIZE
-            with ThreadPoolExecutor(max_workers=C.TP_SIZE) as workers:
-                list(workers.map(reset_rank, range(owner, owner + C.TP_SIZE)))
+            with self._upload_pool() as workers:
+                self._copy_ranks(workers, reset_rank, range(owner, owner + C.TP_SIZE))
         except BaseException:
             self.failed = True
             raise
@@ -268,7 +282,7 @@ class PackedSession:
         g = self.graphs
         selections = []
         preparing = perf_counter() if sample_all else 0.0
-        with ThreadPoolExecutor(max_workers=C.TP_SIZE) as workers:
+        with self._upload_pool() as workers:
             for dp, group in enumerate(groups):
                 owner = dp * C.TP_SIZE
                 # Both graph images start idle. Clear a DP exactly once after
@@ -291,8 +305,10 @@ class PackedSession:
                                 field.copy_(values[name])
                     for name in ("moe_num_tokens", "attention_num_tokens"):
                         g.arguments[index][name][owner:owner + C.TP_SIZE] = count
-                    list(workers.map(lambda rank: g.decode_inputs.upload(g.runtime, rank, owner),
-                                     range(owner, owner + C.TP_SIZE)))
+                    self._copy_ranks(
+                        workers, lambda rank: g.decode_inputs.upload(g.runtime, rank, owner),
+                        range(owner, owner + C.TP_SIZE),
+                    )
                 else:
                     self._upload_prefill_group(owner, values, workers)
         self._active_dps[index] = {dp for dp, group in enumerate(groups) if group}
@@ -371,8 +387,7 @@ class PackedSession:
                 dst = g.ranks[0][rank][name]
                 g.runtime.copy_to(dst.data_ptr, value.data_ptr(), value.nbytes, worker_id=rank)
 
-        # All copies finish before the next DP group stages its inputs in the same buffers.
-        list(workers.map(upload_rank, range(owner, owner + C.TP_SIZE)))
+        self._copy_ranks(workers, upload_rank, range(owner, owner + C.TP_SIZE))
 
 
 @contextmanager
@@ -389,9 +404,10 @@ def open_packed_session(args, devices, weights, engram, memory, report, *, reque
     with open_resident_graphs(
         args, devices, weights, engram, memory, report,
         prefill_slab_rows=manifests[0]["moe_slab_rows"], request_slots=request_slots,
-    ) as graphs:
+    ) as graphs, ThreadPoolExecutor(max_workers=C.TP_SIZE) as uploads:
         session = PackedSession(graphs, request_slots, args.context_capacity,
-                                (args.capacity, args.decode_capacity), audit_logits=audit_logits)
+                                (args.capacity, args.decode_capacity), audit_logits=audit_logits,
+                                upload_workers=uploads)
         try:
             yield session
         finally:
