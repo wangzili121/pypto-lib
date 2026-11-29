@@ -89,7 +89,9 @@ def make_packed_draft_graph(pages, c1a_bucket, c2a_bucket, block, *, last_layers
     # Native C1A/C2A share the DSL's table-width variable. Pad only the
     # metadata and keep C2A's score and Top-K arenas half-width.
     c2a = inline(make_packed_draft_indexer(pages, c2a_bucket, 2, block, table_bucket=c1a_bucket))
-    gather_history = make_packed_selection_gather(pages, block)
+    gather_history = make_packed_selection_gather(
+        pages, block, ordered_prefix=max(c1a_bucket, c2a_bucket) <= index_topk,
+    )
     attend_history = make_packed_gathered_attention(pages, block)
     retain_history = True
     history_groups = 8 if retain_history else 1

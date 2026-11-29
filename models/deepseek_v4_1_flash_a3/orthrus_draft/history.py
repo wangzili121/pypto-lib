@@ -64,7 +64,7 @@ def packed_history_lookup(kind):
     raise ValueError("invalid packed cache codec")
 
 
-def make_packed_history_gather(kind, physical_pages, selected_rows, *, queries=None):
+def make_packed_history_gather(kind, physical_pages, selected_rows, *, queries=None, ordered_prefix=False):
     """Read packed rows directly from the target bank and round to BF16 once."""
     import pypto.language as pl
     from ..quant import decode_fp8_cache_values
@@ -75,6 +75,8 @@ def make_packed_history_gather(kind, physical_pages, selected_rows, *, queries=N
         raise ValueError("invalid packed gather capacity")
     if queries is not None and (kind != "fp4" or queries <= 0 or selected_rows % (queries * ROW_TILE)):
         raise ValueError("compressed gather requires equal tiled capacity per query")
+    if ordered_prefix and (queries is None or PAGE_ROWS % ROW_TILE):
+        raise ValueError("ordered history requires query-major FP4 selections and aligned pages")
     window = kind == "fp8"
     width = HEAD_DIM if window else HEAD_DIM // 2
     group = 32 if window else 16
@@ -106,8 +108,14 @@ def make_packed_history_gather(kind, physical_pages, selected_rows, *, queries=N
                 if device_plan:
                     live = pl.read(starts_or_lengths, [block // tiles_per_query])
                     start = pl.cast(PADDED_TILE, pl.INT32)
-                    if block % tiles_per_query * ROW_TILE < live:
+                    offset = block % tiles_per_query * ROW_TILE
+                    if offset < live:
                         start = pl.cast(SCATTER_TILE, pl.INT32)
+                        if ordered_prefix:
+                            # Short Indexer writes rows in logical prefix order.
+                            # A full aligned tile stays within one physical page.
+                            if offset + ROW_TILE <= live:
+                                start = pl.read(rows, [block, 0])
                 else:
                     start = pl.read(starts_or_lengths, [block])
                 if start == PADDED_TILE:

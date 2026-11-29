@@ -67,10 +67,12 @@ def make_packed_swa_chain(physical_pages, heads, block_size):
     return attend
 
 
-def make_packed_selection_gather(compressed_pages, block_size):
+def make_packed_selection_gather(compressed_pages, block_size, *, ordered_prefix=False):
     import pypto.language as pl
 
-    gather_entry = make_packed_history_gather("fp4", compressed_pages, block_size * TOPK, queries=block_size)
+    gather_entry = make_packed_history_gather(
+        "fp4", compressed_pages, block_size * TOPK, queries=block_size, ordered_prefix=ordered_prefix,
+    )
     gather = pl.jit.inline(auto_scope=False)(gather_entry._func)
 
     @pl.jit.inline(auto_scope=False)
