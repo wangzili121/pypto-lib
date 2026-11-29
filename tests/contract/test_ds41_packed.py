@@ -336,3 +336,21 @@ def test_verify_compact_output_and_full_logits_audit(registered):
     logits[1, 7] = float("nan")
     with pytest.raises(FloatingPointError, match="Nonfinite"):
         session._read_sampled_ids(rows)
+
+
+def test_teacher_readback_owns_rows_across_registered_scratch_reuse():
+    session, _ = _make_verify_target()
+    scratch = torch.empty((7, c.FLASH.vocab_size), dtype=torch.float32).share_memory_()
+    session.graphs.host_io["logits"] = scratch
+    source = torch.arange(8, dtype=torch.float32)[:, None].expand(-1, c.FLASH.vocab_size).contiguous()
+    session.graphs.ranks.extend((None, [{"logits": SimpleNamespace(data_ptr=source.data_ptr())}]))
+
+    def copy_from(dst, src, size, *, worker_id, src_offset):
+        assert dst == scratch.data_ptr()
+        ctypes.memmove(dst, src + src_offset, size)
+
+    session.graphs.runtime.copy_from = copy_from
+    first = session._read_logits(0, 1, 3)
+    second = session._read_logits(0, 7, 1)
+    assert torch.equal(first, source[1:4])
+    assert torch.equal(second, source[7:8])

@@ -320,11 +320,14 @@ class PackedSession:
 
     def _read_logits(self, rank, row, count, *, index=1):
         g = self.graphs
-        logits = torch.empty((count, C.FLASH.vocab_size), dtype=torch.float32)
+        scratch = g.host_io.get("logits")
+        reuse = scratch is not None and count <= len(scratch)
+        logits = scratch[:count] if reuse else torch.empty((count, C.FLASH.vocab_size), dtype=torch.float32)
         source = g.ranks[index][rank]["logits"]
         g.runtime.copy_from(logits.data_ptr(), source.data_ptr, logits.nbytes,
                             src_offset=row * logits[0].nbytes, worker_id=rank)
-        return logits
+        # A teacher chunk can outlive this dispatch and the next scratch write.
+        return logits.clone() if reuse else logits
 
     def _read_sampled_ids(self, selections, *, index=1):
         g = self.graphs
