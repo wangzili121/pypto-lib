@@ -8,7 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """Bind the single-host A3 draft to the resident target worker."""
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import wait
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -128,7 +128,7 @@ class FinalState:
 class ResidentDraft:
     """Propose one pending block per DP from the target's committed pages."""
 
-    def __init__(self, graphs, program, geometry, head, artifact, *, inputs, capture_inputs=None):
+    def __init__(self, graphs, program, geometry, head, artifact, *, inputs, upload_workers, capture_inputs=None):
         from .attention_tape import (
             packed_attention_tape_shapes, packed_core_tape_shapes, packed_qkv_tape_shapes, packed_wo_tape_shapes,
         )
@@ -141,7 +141,7 @@ class ResidentDraft:
         self.tp, self.world = C.TP_SIZE, C.EP_SIZE
         self.student = None
         self.last_propose_seconds = {}
-        self.inputs = inputs
+        self.inputs, self.upload_workers = inputs, upload_workers
         self.counts = torch.zeros(C.EP_SIZE, dtype=torch.int32).share_memory_()
         self.previous_owners = set()
         # Draft and target consume IDs synchronously before the next dispatch.
@@ -229,6 +229,15 @@ class ResidentDraft:
         indices = self.inputs.fields[2]["logit_row_indices"].fill_(-1)
         indices[:candidates] = torch.arange(candidates, dtype=torch.int32)
 
+    def _upload_ranks(self, ranks, owner):
+        transfers = [self.upload_workers.submit(self.inputs.upload, self.runtime, rank, owner)
+                     for rank in ranks]
+        # No shared image can be restaged until every rank stops reading it,
+        # including after a failed transfer.
+        wait(transfers)
+        for transfer in transfers:
+            transfer.result()
+
     def propose(self, session, handle, anchor, candidates, *, capture_rows=0):
         capture = (handle, capture_rows) if capture_rows else None
         return self.propose_batch(session, [(handle, anchor, candidates)], capture=capture)[handle]
@@ -262,22 +271,21 @@ class ResidentDraft:
 
         stage_seconds = perf_counter() - start
         owners = set(groups)
-        with ThreadPoolExecutor(max_workers=C.TP_SIZE) as workers:
-            active = next(iter(groups))
-            idle = (rank for owner in self.previous_owners - owners for rank in range(owner, owner + C.TP_SIZE))
-            list(workers.map(lambda rank: self.inputs.upload(g.runtime, rank, active), idle))
-            self.counts.zero_()
-            for owner, (record, anchor, candidates) in groups.items():
-                mark = perf_counter()
-                rows = max(candidates, capture_rows) if owner == capture_owner else candidates
-                self._stage(record.handle, record.committed, record.pages, anchor, rows)
-                stage_seconds += perf_counter() - mark
-                ranks = range(owner, owner + C.TP_SIZE)
-                list(workers.map(lambda rank: self.inputs.upload(g.runtime, rank, owner), ranks))
-                self.counts[owner:owner + C.TP_SIZE] = block
-                if owner == capture_owner:
-                    self.capture_inputs.images[2].copy_(self.inputs.images[2])
-                    self.capture_inputs.upload(g.runtime, owner, owner)
+        active = next(iter(groups))
+        idle = (rank for owner in self.previous_owners - owners for rank in range(owner, owner + C.TP_SIZE))
+        self._upload_ranks(idle, active)
+        self.counts.zero_()
+        for owner, (record, anchor, candidates) in groups.items():
+            mark = perf_counter()
+            rows = max(candidates, capture_rows) if owner == capture_owner else candidates
+            self._stage(record.handle, record.committed, record.pages, anchor, rows)
+            stage_seconds += perf_counter() - mark
+            ranks = range(owner, owner + C.TP_SIZE)
+            self._upload_ranks(ranks, owner)
+            self.counts[owner:owner + C.TP_SIZE] = block
+            if owner == capture_owner:
+                self.capture_inputs.images[2].copy_(self.inputs.images[2])
+                self.capture_inputs.upload(g.runtime, owner, owner)
         self.previous_owners = owners
 
         arguments = self.arguments
