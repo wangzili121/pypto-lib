@@ -30,7 +30,10 @@ def swa_spans(page_table, anchor: int, physical_pages: int, *, stride_rows=WINDO
     return tuple(spans + [(0, 0, 0)] * (2 - len(spans)))
 
 
-def make_swa_attention(heads: int, *, token_major_query: bool = False, fused: bool = False, block_size: int = BLOCK):
+def make_swa_attention(
+    heads: int, *, token_major_query: bool = False, fused: bool = False,
+    block_size: int = BLOCK, dense_window: bool = False,
+):
     import pypto.language as pl
 
     if block_size not in (8, 16, BLOCK):
@@ -68,19 +71,22 @@ def make_swa_attention(heads: int, *, token_major_query: bool = False, fused: bo
         block_low = pl.create_tensor([heads * block_size, block_columns], dtype=pl.BF16)
         with pl.spmd(heads, name_hint="orthrus_v41_swa_qk"):
             head = pl.tile.get_block_idx()
-            history = pl.create_l1([WINDOW, HEAD_DIM], pl.BF16)
-            history = pl.gather_row(
-                history, zeros, [0, 0], [0, 0], [WINDOW, HEAD_DIM]
-            )
-            for span in pl.range(2):
-                dst = pl.cast(pl.read(spans, [span, 0]), pl.INDEX)
-                src = pl.cast(pl.read(spans, [span, 1]), pl.INDEX)
-                length = pl.cast(pl.read(spans, [span, 2]), pl.INDEX)
-                if length > 0:
-                    history = pl.gather_row(
-                        history, pages, [dst, 0], [src, 0], [WINDOW, HEAD_DIM],
-                        valid_shape=[length, HEAD_DIM],
-                    )
+            if dense_window:
+                history = pl.slice(pages, [WINDOW, HEAD_DIM], [0, 0])
+            else:
+                history = pl.create_l1([WINDOW, HEAD_DIM], pl.BF16)
+                history = pl.gather_row(
+                    history, zeros, [0, 0], [0, 0], [WINDOW, HEAD_DIM]
+                )
+                for span in pl.range(2):
+                    dst = pl.cast(pl.read(spans, [span, 0]), pl.INDEX)
+                    src = pl.cast(pl.read(spans, [span, 1]), pl.INDEX)
+                    length = pl.cast(pl.read(spans, [span, 2]), pl.INDEX)
+                    if length > 0:
+                        history = pl.gather_row(
+                            history, pages, [dst, 0], [src, 0], [WINDOW, HEAD_DIM],
+                            valid_shape=[length, HEAD_DIM],
+                        )
 
             row = head * block_size
             if token_major_query:
@@ -121,19 +127,22 @@ def make_swa_attention(heads: int, *, token_major_query: bool = False, fused: bo
             lse[row:row + block_size, 0:1] = pl.add(ref, pl.log(total))
         with pl.spmd(heads, name_hint="orthrus_v41_swa_pv"):
             head = pl.tile.get_block_idx()
-            history = pl.create_l1([WINDOW, HEAD_DIM], pl.BF16)
-            history = pl.gather_row(
-                history, zeros, [0, 0], [0, 0], [WINDOW, HEAD_DIM]
-            )
-            for span in pl.range(2):
-                dst = pl.cast(pl.read(spans, [span, 0]), pl.INDEX)
-                src = pl.cast(pl.read(spans, [span, 1]), pl.INDEX)
-                length = pl.cast(pl.read(spans, [span, 2]), pl.INDEX)
-                if length > 0:
-                    history = pl.gather_row(
-                        history, pages, [dst, 0], [src, 0], [WINDOW, HEAD_DIM],
-                        valid_shape=[length, HEAD_DIM],
-                    )
+            if dense_window:
+                history = pl.slice(pages, [WINDOW, HEAD_DIM], [0, 0])
+            else:
+                history = pl.create_l1([WINDOW, HEAD_DIM], pl.BF16)
+                history = pl.gather_row(
+                    history, zeros, [0, 0], [0, 0], [WINDOW, HEAD_DIM]
+                )
+                for span in pl.range(2):
+                    dst = pl.cast(pl.read(spans, [span, 0]), pl.INDEX)
+                    src = pl.cast(pl.read(spans, [span, 1]), pl.INDEX)
+                    length = pl.cast(pl.read(spans, [span, 2]), pl.INDEX)
+                    if length > 0:
+                        history = pl.gather_row(
+                            history, pages, [dst, 0], [src, 0], [WINDOW, HEAD_DIM],
+                            valid_shape=[length, HEAD_DIM],
+                        )
 
             row = head * block_size
             local_hi = pl.slice(local_high, [block_size, WINDOW], [row, 0])

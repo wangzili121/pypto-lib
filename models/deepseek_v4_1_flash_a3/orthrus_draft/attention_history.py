@@ -30,7 +30,8 @@ def packed_swa_controls(page_table, anchor, physical_pages):
 
 def packed_swa_programs(physical_pages, heads, block_size):
     gather = make_packed_history_gather("fp8", physical_pages, WINDOW)
-    attention = make_swa_attention(heads, token_major_query=True, block_size=block_size)
+    # The gather already writes the whole window with zeros in unfilled rows.
+    attention = make_swa_attention(heads, token_major_query=True, block_size=block_size, dense_window=True)
     return gather, attention
 
 
