@@ -57,23 +57,20 @@ def make_reduce(rows, *, inline=False):
     kernel = pl.jit.inline if inline else pl.jit
     @kernel
     def reduce(sums: pl.Tensor, flags: pl.Tensor, out_sums: pl.Out[pl.Tensor], out_flags: pl.Out[pl.Tensor]):
-        padded = pl.create_tensor([R * 64, 8], dtype=pl.FP32)
-        good = pl.create_tensor([R * 64, 8], dtype=pl.FP32)
-        with pl.spmd(R, name_hint="orthrus_gradient_pad"):
-            row = pl.tile.get_block_idx() * 64
-            padded[row:row + 64, 0:8] = pl.full([64, 8], dtype=pl.FP32, value=0.)
-            good[row:row + 64, 0:8] = pl.full([64, 8], dtype=pl.FP32, value=1.)
-        with pl.spmd(R, name_hint="orthrus_gradient_actual"):
-            base = pl.tile.get_block_idx() * 64
-            for part in pl.range(64):
-                row = base + part
-                if row < rows:
-                    padded[row:row + 1, 0:8] = pl.slice(sums, [1, 8], [row, 0])
-                    good[row:row + 1, 0:8] = pl.slice(flags, [1, 8], [row, 0])
         with pl.spmd(R, name_hint="orthrus_gradient_reduce"):
             row = pl.tile.get_block_idx()
-            out_sums[row:row + 1, 0:8] = pl.col_sum(pl.slice(padded, [64, 8], [row * 64, 0]))
-            out_flags[row:row + 1, 0:8] = pl.reshape(pl.row_min(pl.transpose(pl.slice(good, [64, 8], [row * 64, 0]), 0, 1)), [1, 8])
+            base = row * 64
+            count = pl.min(rows - base, 64)
+            sums_tile = pl.load(sums, [base, 0], [64, 8], valid_shape=[count, 8])
+            flags_tile = pl.load(flags, [base, 0], [64, 8], valid_shape=[count, 8])
+            padded_sums = pl.tile.fillpad(sums_tile, pad_value=pl.PadValue.zero)
+            # The minimum over flags (0 or 1) ignores the padded lanes.
+            padded_flags = pl.tile.fillpad(flags_tile, pad_value=pl.PadValue.max)
+            total = pl.col_sum(padded_sums)
+            scratch = pl.create_tile([8, 64], dtype=pl.FP32)
+            finite = pl.reshape(pl.row_min(pl.transpose(padded_flags, 0, 1), tmp_tile=scratch), [1, 8])
+            pl.store(total, [row, 0], out_sums)
+            pl.store(finite, [row, 0], out_flags)
         return out_sums, out_flags
 
     @pl.jit.host
