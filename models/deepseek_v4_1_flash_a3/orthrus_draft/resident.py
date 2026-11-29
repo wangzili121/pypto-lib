@@ -26,7 +26,7 @@ from .head import bind_head
 from .history import packed_history_lookup
 from .indexer import INDEX_CAPACITIES
 from .inputs import draft_engram_prefix_rows
-from .packed_indexer import packed_index_controls
+from .packed_indexer import packed_index_prefix
 
 
 @dataclass(frozen=True)
@@ -213,8 +213,9 @@ class ResidentDraft:
         provisional = [anchor] + [self.mask_token_id] * (prefix - 1)
         engram = g.engram.lookup(provisional, prefix, position, request_id=handle, commit=False)
         window = packed_swa_controls(pages, position, self.geometry.pages)
-        index = [packed_index_controls(pages, position, ratio, block, bucket=self.geometry.buckets[0])
-                 for ratio in (1, 2)]
+        page_table = torch.as_tensor(pages, dtype=torch.int32)
+        bucket = self.geometry.buckets[0]
+        index = [packed_index_prefix(page_table, position, ratio, bucket=bucket) for ratio in (1, 2)]
         for image in self.inputs.fields[1:]:
             image["draft_embeddings"].copy_(embeddings)
             image["pre_mix"].copy_(self.inputs.fields[0]["pre_mix"])
@@ -223,9 +224,10 @@ class ResidentDraft:
                 image[name][:, :block].copy_(table[:, position:position + block])
             for name, value in zip(("window_rows", "window_starts", "window_spans", "window_bias"), window, strict=True):
                 image[name].copy_(value)
-            for family, (_, table, _, visible) in zip(("c1a", "c2a"), index, strict=True):
-                image[f"{family}_table"].copy_(table)
-                image[f"{family}_visible"].copy_(visible)
+            for family, (_, physical, visible) in zip(("c1a", "c2a"), index, strict=True):
+                table = image[f"{family}_table"].fill_(-1)
+                table[0, :physical.numel()].copy_(physical)
+                image[f"{family}_visible"].fill_(visible)
         indices = self.inputs.fields[2]["logit_row_indices"].fill_(-1)
         indices[:candidates] = torch.arange(candidates, dtype=torch.int32)
 

@@ -13,8 +13,8 @@ from .sparse_attention import TOPK
 from .swa import WINDOW
 
 
-def packed_index_controls(page_table, anchor, ratio, block_size, *, bucket=None):
-    """Prepare one committed prefix for all queries of a draft request."""
+def packed_index_prefix(page_table, anchor, ratio, *, bucket=None):
+    """Validate the visible pages and length for one draft index family."""
     import torch
 
     if ratio not in (1, 2) or not 0 <= anchor <= INDEX_CAPACITIES[-1]:
@@ -28,8 +28,16 @@ def packed_index_controls(page_table, anchor, ratio, block_size, *, bucket=None)
     pages = torch.as_tensor(page_table, dtype=torch.int32)[:count]
     if pages.numel() != count or bool((pages < 0).any()):
         raise ValueError("committed index rows require allocated physical pages")
+    return bucket, pages, visible
+
+
+def packed_index_controls(page_table, anchor, ratio, block_size, *, bucket=None):
+    """Prepare one committed prefix for all queries of a draft request."""
+    import torch
+
+    bucket, pages, visible = packed_index_prefix(page_table, anchor, ratio, bucket=bucket)
     table = torch.full((1, bucket // WINDOW), -1, dtype=torch.int32)
-    table[0, :count] = pages
+    table[0, :pages.numel()] = pages
     capacity = max(16, block_size)
     return bucket, table, torch.zeros(capacity, dtype=torch.int32), torch.full((capacity,), visible, dtype=torch.int32)
 
@@ -83,7 +91,7 @@ def make_packed_draft_indexer(physical_pages, bucket, ratio, block_size, *, tabl
             # Every committed row fits in Top-K. No projection or scores needed.
             with pl.spmd(block_size, name_hint="orthrus_short_index") as selected_ready:
                 token = pl.tile.get_block_idx()
-                _write_c2a_short_topk(table, request_ids, visible, selected, token)
+                _write_c2a_short_topk(table, request_ids, visible, rows, token)
         else:
             start = pl.system.task_dummy(deps=[])
             projected = pl.create_tensor([capacity, index_width], dtype=pl.BF16)
@@ -115,7 +123,10 @@ def make_packed_draft_indexer(physical_pages, bucket, ratio, block_size, *, tabl
         counts = pl.create_tensor([block_size, 8], dtype=pl.INT32)
         with pl.spmd(block_size, name_hint="orthrus_index_mask", deps=[selected_ready]) as masked:
             token = pl.tile.get_block_idx()
-            indices = pl.load(selected, [token, 0], [1, TOPK])
+            if short:
+                indices = pl.load(rows, [token, 0], [1, TOPK])
+            else:
+                indices = pl.load(selected, [token, 0], [1, TOPK])
             valid = pl.tile.cmps(pl.cast(indices, pl.FP32), -1.0, cmp_type=4)
             zeros = pl.tile.full([1, TOPK], dtype=pl.FP32, value=0)
             invalid = pl.tile.full([1, TOPK], dtype=pl.FP32, value=-1e30)
@@ -129,7 +140,8 @@ def make_packed_draft_indexer(physical_pages, bucket, ratio, block_size, *, tabl
                 total = total + pl.tile.read(partials, [0, lane])
             packed = pl.tile.full([1, 8], dtype=pl.INT32, value=0)
             pl.tile.write(packed, [0, 0], pl.cast(total, pl.INT32))
-            pl.store(indices, [token, 0], rows)
+            if not short:
+                pl.store(indices, [token, 0], rows)
             pl.store(mask, [token, 0], bias)
             pl.store(packed, [token, 0], counts)
         result_lengths = pl.reshape(lengths, [1, block_size])
