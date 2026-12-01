@@ -288,6 +288,33 @@ def test_draft_batches_distinct_owners_and_clears_departing_group(request):
     assert len(calls) == 2
 
 
+def test_draft_capture_uploads_the_owner_image_only_to_the_capture_bank():
+    from models.deepseek_v4_1_flash_a3.orthrus_draft.resident import ResidentDraft
+    from models.deepseek_v4_1_flash_a3.replay import DecodeInputs
+
+    inputs = DecodeInputs({"logit_row_indices": torch.full((16,), -1, dtype=torch.int32)})
+    inputs.fields[2]["logit_row_indices"][:7] = torch.arange(7, dtype=torch.int32)
+    owner = 2 * c.TP_SIZE
+    peers = range(owner, owner + c.TP_SIZE)
+    banks = {rank: torch.full_like(inputs.images[0], 255) for rank in peers}
+    capture = torch.full_like(inputs.images[0], 127)
+    inputs.devices.update({rank: SimpleNamespace(data_ptr=row.data_ptr()) for rank, row in banks.items()})
+    draft = ResidentDraft.__new__(ResidentDraft)
+    draft.inputs = inputs
+    draft.capture_inputs = SimpleNamespace(devices={owner: SimpleNamespace(data_ptr=capture.data_ptr())})
+    draft.runtime = SimpleNamespace(copy_to=lambda dst, src, size, **_: ctypes.memmove(dst, src, size))
+    with ThreadPoolExecutor(max_workers=c.TP_SIZE) as draft.upload_workers:
+        draft._upload_ranks(peers, owner, capture_owner=True)
+        assert torch.equal(capture, inputs.images[2])
+        assert bool((banks[owner] == 255).all())
+        for rank in range(owner + 1, owner + c.TP_SIZE):
+            assert torch.equal(banks[rank], inputs.images[1])
+        inputs.fields[2]["logit_row_indices"][0] = 5
+        draft._upload_ranks(peers, owner)
+        assert torch.equal(banks[owner], inputs.images[2])
+        assert not torch.equal(capture, inputs.images[2])
+
+
 def test_decode_excludes_touched_pages_beyond_visible_prefix():
     session, _ = _make_verify_target()
     handle = session.admit("boundary", 0, 253)
@@ -312,6 +339,23 @@ def test_decode_excludes_touched_pages_beyond_visible_prefix():
     assert values["window_indices"].max().item() == 254
     assert values["c2a_compressed_slots"].max().item() == -1
     assert record.pages == [0, 1, 2]
+
+
+def test_decode_cache_rows_match_paged_reference_across_window_and_pair_boundaries():
+    from models.deepseek_v4_1_flash_a3.utils import paged_slots, window_metadata
+
+    session = PackedSession(None, 2, 645, (128, 16))
+    table = torch.tensor([[5, 1, 3, 4, 0, 2], [9, 10, 8, 7, 11, 6]], dtype=torch.int32)
+    half = table[:, :3]
+    positions = torch.tensor([0, 1, 126, 127, 128, 129, 254, 255, 256, 257, 510, 511, 512, 513, 644],
+                             dtype=torch.int32)
+    requests = torch.arange(len(positions), dtype=torch.int32) % len(table)
+    for pos, req in ((positions, requests), (positions[:0], requests[:0])):
+        slots, window, _ = window_metadata(pos, req, table)
+        compressed = paged_slots(pos, req, half, c.BLOCK_SIZE, 2, True)
+        results = session._decode_cache_rows(pos, req, table)
+        for value, expected in zip(results, (slots, window, compressed), strict=True):
+            torch.testing.assert_close(value, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("registered", (False, True))

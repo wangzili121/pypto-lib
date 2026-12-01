@@ -55,6 +55,7 @@ class PackedSession:
         self._sampled_output = None
         self.last_verify_seconds = {}
         self._pages_per_slot = (context + C.BLOCK_SIZE - 1) // C.BLOCK_SIZE
+        self._window_offsets = torch.arange(C.FLASH.sliding_window, dtype=torch.int64)
 
     def _ready(self):
         if self.failed:
@@ -249,10 +250,13 @@ class PackedSession:
         values = dict(g.host_io["idle_inputs"][0 if not index else 1])
         pos = torch.tensor(positions, dtype=torch.int32)
         req = torch.tensor(owners, dtype=torch.int32)
-        slots, window, _ = window_metadata(pos, req, table)
-        compressed = paged_slots(pos, req, half, C.BLOCK_SIZE, 2, True)
-        def pad(value, fill=-1):
-            out = torch.full((capacity, *value.shape[1:]), fill, dtype=value.dtype)
+        if index:
+            slots, window, compressed = self._decode_cache_rows(pos, req, table)
+        else:
+            slots, window, _ = window_metadata(pos, req, table)
+            compressed = paged_slots(pos, req, half, C.BLOCK_SIZE, 2, True)
+        def pad(value, fill=-1, *, dtype=None):
+            out = torch.full((capacity, *value.shape[1:]), fill, dtype=value.dtype if dtype is None else dtype)
             out[:value.shape[0]] = value
             return out
         starts = torch.tensor([0, *lengths, *([count] * (self.slots - len(group)))], dtype=torch.int32)
@@ -268,7 +272,10 @@ class PackedSession:
         elif lookups:
             engram[:, :count] = torch.cat(lookups, dim=1)
         window_slots = pad(slots)
-        values.update(embedding=pad(emb, 0), initial_pre=initial, engram_lookup=engram,
+        # Decode consumes FP32 residual input. Widen while filling the padded
+        # tensor instead of materializing both padded BF16 and FP32 arrays.
+        values.update(embedding=pad(emb, 0, dtype=torch.float32 if index else None),
+                      initial_pre=initial, engram_lookup=engram,
                       logit_rows=rows, c2a_index_block_table=half, c1a_index_block_table=table,
                       state_block_table=state, c1a_compressed_slots=window_slots,
                       c2a_compressed_slots=pad(compressed))
@@ -286,6 +293,25 @@ class PackedSession:
             values.update(counts=torch.tensor([count, count], dtype=torch.int32),
                           identity_rows=order, replay_rows=order)
         return values, sampled, count
+
+    def _decode_cache_rows(self, positions, requests, table):
+        # _inputs builds these tables from the live prefix. Its row labels and
+        # logical pages are already bounded by the admitted history.
+        pos = positions.to(torch.int64)
+        req = requests.to(torch.int64)
+        start = (pos + 1 - len(self._window_offsets)).clamp_min_(0)
+        visible = start[:, None] + self._window_offsets
+        last = pos[:, None] - start[:, None]
+        physical = table[req[:, None], visible.clamp_max_(pos[:, None]) // C.BLOCK_SIZE]
+        window = physical * C.BLOCK_SIZE + visible.remainder_(C.BLOCK_SIZE).int()
+        slots = window.gather(1, last).flatten().long()
+        window.masked_fill_(self._window_offsets > last, -1)
+        logical = pos // 2
+        # C2A aliases the prefix of this page table. Only the second row
+        # of each pair publishes a compressed row.
+        compressed = table[req, logical // C.BLOCK_SIZE].long() * C.BLOCK_SIZE + logical.remainder_(C.BLOCK_SIZE)
+        compressed.masked_fill_(pos % 2 == 0, -1)
+        return slots, window, compressed
 
     def _dispatch(self, groups, index, capacity, *, sample_all=False, greedy_ids=False):
         g = self.graphs

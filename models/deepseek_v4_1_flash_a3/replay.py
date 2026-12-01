@@ -82,10 +82,11 @@ class DecodeInputs:
             fields["query_start_loc"][1] = 1
             fields["logit_row_indices"][0] = 0 if image == 2 else -1
 
-    def upload(self, runtime, rank, owner):
+    def upload(self, runtime, rank, owner, *, destination=None):
         slot = 2 if rank == owner else int(rank // C.TP_SIZE == owner // C.TP_SIZE)
         image = self.images[slot]
-        runtime.copy_to(self.devices[rank].data_ptr, image.data_ptr(), image.nbytes, worker_id=rank)
+        target = self.devices[rank] if destination is None else destination
+        runtime.copy_to(target.data_ptr, image.data_ptr(), image.nbytes, worker_id=rank)
 
 
 class LogitValidationError(ValueError):

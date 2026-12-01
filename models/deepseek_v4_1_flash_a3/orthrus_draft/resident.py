@@ -237,9 +237,15 @@ class ResidentDraft:
         indices = self.inputs.fields[2]["logit_row_indices"]
         indices[:candidates] = torch.arange(candidates, dtype=torch.int32)
 
-    def _upload_ranks(self, ranks, owner):
-        transfers = [self.upload_workers.submit(self.inputs.upload, self.runtime, rank, owner)
-                     for rank in ranks]
+    def _upload_ranks(self, ranks, owner, *, capture_owner=False):
+        upload = self.inputs.upload
+        if capture_owner:
+            capture = self.capture_inputs.devices[owner]
+            transfers = [self.upload_workers.submit(upload, self.runtime, owner, owner, destination=capture)]
+            ranks = range(owner + 1, owner + C.TP_SIZE)
+        else:
+            transfers = []
+        transfers.extend(self.upload_workers.submit(upload, self.runtime, rank, owner) for rank in ranks)
         # No shared image can be restaged until every rank stops reading it,
         # including after a failed transfer.
         wait(transfers)
@@ -289,11 +295,10 @@ class ResidentDraft:
             self._stage(record.handle, record.committed, record.pages, anchor, rows)
             stage_seconds += perf_counter() - mark
             ranks = range(owner, owner + C.TP_SIZE)
-            self._upload_ranks(ranks, owner)
+            # Capturing remaps the owner's input parameters to the capture bank.
+            # Upload there directly alongside the peers' ordinary images.
+            self._upload_ranks(ranks, owner, capture_owner=owner == capture_owner)
             self.counts[owner:owner + C.TP_SIZE] = block
-            if owner == capture_owner:
-                self.capture_inputs.images[2].copy_(self.inputs.images[2])
-                self.capture_inputs.upload(g.runtime, owner, owner)
         self.previous_owners = owners
 
         arguments = self.arguments
