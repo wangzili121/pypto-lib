@@ -23,6 +23,10 @@ def make_sparse_attention(*, head_major_swa=False, block_size=BLOCK, gathered_se
     gathered_stride = 0 if shared_prefix else TOPK
     compact = shared_prefix and block_size == 4
 
+    # At K4 the standalone layout was faster on A3. Wider blocks avoid the
+    # intermediate global-memory write by gathering in the merge task.
+    fuse_layout = head_major_swa and block_size > 4
+
     @pl.jit
     def attend(
         query: pl.Tensor, pages: pl.Tensor, rows: pl.Tensor, lengths: pl.Tensor,
@@ -31,8 +35,7 @@ def make_sparse_attention(*, head_major_swa=False, block_size=BLOCK, gathered_se
     ):
         segment_output = pl.create_tensor([block_size * PARTS * HEAD_TILE, HEAD_DIM], dtype=pl.FP32)
         segment_lse = pl.create_tensor([block_size * PARTS * HEAD_TILE, 1], dtype=pl.FP32)
-        if head_major_swa:
-            # SWA emits one block per head. Merge consumes all heads of one token.
+        if head_major_swa and not fuse_layout:
             local_values = pl.create_tensor([block_size * HEAD_TILE, HEAD_DIM], dtype=pl.FP32)
             lse_rows = pl.create_tensor([block_size, HEAD_TILE], dtype=pl.FP32)
             with pl.spmd(block_size, name_hint="orthrus_v41_swa_layout"):
@@ -48,7 +51,6 @@ def make_sparse_attention(*, head_major_swa=False, block_size=BLOCK, gathered_se
         else:
             local_values = local_output
             local_logsumexp = local_lse
-
         # Part-major dispatch skips empty segments in the four-row shared bank.
         # Wider blocks keep token-major dispatch for a full prefix.
         if compact:
@@ -92,24 +94,35 @@ def make_sparse_attention(*, head_major_swa=False, block_size=BLOCK, gathered_se
             token = pl.tile.get_block_idx()
             start = token * HEAD_TILE
             count = pl.cast(pl.read(lengths, [token]), pl.INDEX)
-            merged = pl.slice(local_values, [HEAD_TILE, HEAD_DIM], [start, 0])
-            merged_lse = pl.slice(local_logsumexp, [HEAD_TILE, 1], [start, 0])
+            if fuse_layout:
+                # Gather the SWA rows into the merger's UB tile.
+                merged = pl.create_tile([HEAD_TILE, HEAD_DIM], dtype=pl.FP32)
+                lse_row = pl.tile.full([1, HEAD_TILE], pl.FP32, value=0.0)
+                for head in pl.range(HEAD_TILE):
+                    swa_row = head * block_size + token
+                    swa_value = pl.load(local_output, [swa_row, 0], [1, HEAD_DIM])
+                    merged = pl.tile.assemble(merged, swa_value, [head, 0])
+                    pl.tile.write(lse_row, [0, head], pl.read(local_lse, [swa_row, 0]))
+                merged_lse = pl.reshape(lse_row, [HEAD_TILE, 1])
+            else:
+                merged = pl.load(local_values, [start, 0], [HEAD_TILE, HEAD_DIM])
+                merged_lse = pl.load(local_logsumexp, [start, 0], [HEAD_TILE, 1])
             for part in pl.range(PARTS):
                 if part * TILE < count:
                     source = (token * PARTS + part) * HEAD_TILE
-                    value = pl.slice(segment_output, [HEAD_TILE, HEAD_DIM], [source, 0])
-                    value_lse = pl.slice(segment_lse, [HEAD_TILE, 1], [source, 0])
+                    segment_value = pl.load(segment_output, [source, 0], [HEAD_TILE, HEAD_DIM])
+                    segment_logsumexp = pl.load(segment_lse, [source, 0], [HEAD_TILE, 1])
                     # Local LSE already accounts for the sink, exactly once.
-                    common = pl.maximum(merged_lse, value_lse)
+                    common = pl.maximum(merged_lse, segment_logsumexp)
                     left = pl.exp(pl.sub(merged_lse, common))
-                    right = pl.exp(pl.sub(value_lse, common))
+                    right = pl.exp(pl.sub(segment_logsumexp, common))
                     total = pl.add(left, right)
                     merged = pl.row_expand_div(
-                        pl.add(pl.row_expand_mul(merged, left), pl.row_expand_mul(value, right)), total,
+                        pl.add(pl.row_expand_mul(merged, left), pl.row_expand_mul(segment_value, right)), total,
                     )
                     merged_lse = pl.add(common, pl.log(total))
-            output[start:start + HEAD_TILE, 0:HEAD_DIM] = merged
-            lse[start:start + HEAD_TILE, 0:1] = merged_lse
+            pl.store(merged, [start, 0], output)
+            pl.store(merged_lse, [start, 0], lse)
         return output, lse
 
     return attend
