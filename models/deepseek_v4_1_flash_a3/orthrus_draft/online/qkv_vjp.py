@@ -22,6 +22,8 @@ def make_packed_qkv_vjp(block, model, *, world, tp):
     heads = model.num_attention_heads // tp
     width, joint, tail = heads * dim, latent + dim, model.qk_rope_head_dim
     epsilon = model.rms_norm_eps
+    # Process nearby heads together and clear their inactive rows with one tile.
+    rope_group = 4 if heads % 4 == 0 else 1
 
     @pl.jit.inline
     def rope_vjp(seed: pl.Tensor, cosine: pl.Tensor, sine: pl.Tensor, row: pl.Scalar[pl.INT32],
@@ -109,21 +111,23 @@ def make_packed_qkv_vjp(block, model, *, world, tp):
     ):
         q_hi = pl.create_tensor([block * heads, dim], dtype=pl.BF16)
         q_lo = pl.create_tensor([block * heads, dim], dtype=pl.BF16)
-        for row in pl.spmd(block * heads, name_hint="orthrus_query_rope_vjp"):
-            token = row // heads
+        for task in pl.spmd(block * (heads // rope_group), name_hint="orthrus_query_rope_vjp"):
+            token = task // (heads // rope_group)
+            first = task * rope_group
             if token < active_q:
-                main = pl.load(dq, [row, 0], [1, dim - tail])
-                rope = rope_vjp(dq, cosine, sine, row, token)
-                q_head = pl.cast(main, pl.BF16, mode="rint")
-                q_tail = pl.cast(rope, pl.BF16, mode="rint")
-                pl.store(q_head, [row, 0], q_hi)
-                pl.store(q_tail, [row, dim - tail], q_hi)
-                pl.store(pl.cast(pl.sub(main, pl.cast(q_head, pl.FP32)), pl.BF16, mode="rint"), [row, 0], q_lo)
-                pl.store(pl.cast(pl.sub(rope, pl.cast(q_tail, pl.FP32)), pl.BF16, mode="rint"), [row, dim - tail], q_lo)
+                for row in pl.range(first, first + rope_group):
+                    main = pl.load(dq, [row, 0], [1, dim - tail])
+                    rope = rope_vjp(dq, cosine, sine, row, token)
+                    q_head = pl.cast(main, pl.BF16, mode="rint")
+                    q_tail = pl.cast(rope, pl.BF16, mode="rint")
+                    pl.store(q_head, [row, 0], q_hi)
+                    pl.store(q_tail, [row, dim - tail], q_hi)
+                    pl.store(pl.cast(pl.sub(main, pl.cast(q_head, pl.FP32)), pl.BF16, mode="rint"), [row, 0], q_lo)
+                    pl.store(pl.cast(pl.sub(rope, pl.cast(q_tail, pl.FP32)), pl.BF16, mode="rint"), [row, dim - tail], q_lo)
             else:
-                zero = pl.tile.full([1, dim], dtype=pl.BF16, value=0.)
-                pl.store(zero, [row, 0], q_hi)
-                pl.store(zero, [row, 0], q_lo)
+                zero = pl.tile.full([rope_group, dim], dtype=pl.BF16, value=0.)
+                pl.store(zero, [first, 0], q_hi)
+                pl.store(zero, [first, 0], q_lo)
         high = pl.reshape(q_hi, [block, width])
         low = pl.reshape(q_lo, [block, width])
         joint_seed = query_input_vjp(high, low, q_b, joint_seed, active_q)
