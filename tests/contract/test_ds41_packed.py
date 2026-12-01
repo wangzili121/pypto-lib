@@ -315,6 +315,81 @@ def test_draft_capture_uploads_the_owner_image_only_to_the_capture_bank():
         assert not torch.equal(capture, inputs.images[2])
 
 
+@pytest.mark.parametrize("tp", (1, 4))
+def test_online_adam_batches_diagnostics_before_publishing(monkeypatch, tp):
+    import pypto.runtime
+    from models.deepseek_v4_1_flash_a3.orthrus_draft.online.adam import PackedAdam, packed_parameters
+
+    def tensor(ptr, shape, dtype, *, buffer, byte_offset=0):
+        return SimpleNamespace(data_ptr=ptr, shape=tuple(shape), dtype=dtype, buffer=buffer, byte_offset=byte_offset)
+
+    def stack(shards, shape, workers):
+        return SimpleNamespace(shards=tuple(shards), full_shape=tuple(shape), worker_ids=tuple(workers))
+
+    monkeypatch.setattr(pypto.runtime, "DeviceTensor", tensor)
+    monkeypatch.setattr(pypto.runtime, "StackedDeviceTensor", stack)
+
+    def allocate(shape, dtype, *, worker_id):
+        value = torch.empty(shape, dtype=dtype)
+        return tensor(value.data_ptr(), shape, dtype, buffer=value)
+
+    copies, operations = [], []
+    invalid = False
+    parameter_index = 0
+
+    def run(program, *args, config):
+        nonlocal parameter_index
+        operations.append(program)
+        if program == "stage":
+            sums, flags = args[2:4]
+            parameter_index += 1
+            for lane, (subtotal, finite) in enumerate(zip(sums.shards, flags.shards, strict=True)):
+                norm = torch.tensor([[2.0 ** (-parameter_index - lane)] + [0.] * 7], dtype=torch.float32)
+                valid = torch.ones_like(norm)
+                if invalid and parameter_index == 3:
+                    valid[0, 0] = 0
+                ctypes.memmove(subtotal.data_ptr, norm.data_ptr(), norm.nbytes)
+                ctypes.memmove(finite.data_ptr, valid.data_ptr(), valid.nbytes)
+
+    def read_stacked(bank, host):
+        operations.append("read")
+        for out, device, rank in zip(host, bank.shards, bank.worker_ids, strict=True):
+            ctypes.memmove(out.data_ptr(), device.data_ptr, out.nbytes)
+            copies.append(rank)
+
+    model = SimpleNamespace(hidden_size=128, q_lora_rank=64, head_dim=64, num_attention_heads=tp * 8,
+                            o_groups=tp * 2, o_lora_rank=32, num_hidden_layers=2)
+    items = packed_parameters(model, tp)
+    runtime = SimpleNamespace(alloc_tensor=allocate, run=run, copy_stacked_from=read_stacked)
+    banks = [{p.name: allocate((2, *p.shape), torch.float32 if p.fp32 else torch.bfloat16, worker_id=rank) for p in items}
+             for rank in range(tp)]
+    optimizer = PackedAdam(SimpleNamespace(runtime=runtime, config=None, tp=tp, world=tp, ranks=banks, last_layers=2),
+                           model, {p.program_key: ("stage", "apply", "publish") for p in items})
+    gradients = {p.name: stack([banks[lane][p.name] for lane in range(1 if p.replicated else tp)], (), ())
+                 for p in items}
+
+    def differentiate(consume):
+        for layer in (1, 0):
+            consume(SimpleNamespace(layer=layer, owner=0, parameter_gradients=gradients))
+        return SimpleNamespace(rows=7, value=0.1)
+
+    first = optimizer.update(differentiate, rate=0.001)
+    terms = [2.0 ** (-index - lane) for index, p in enumerate(items * 2, 1)
+             for lane in range(1 if p.replicated else tp)]
+    assert first.applied and first.version == 1 and first.gradient_norm == sum(terms) ** .5
+    assert copies == list(range(tp))
+    assert operations[operations.index("read") + 1:] == ["apply"] * 14 + ["publish"] * 14
+
+    operations.clear()
+    copies.clear()
+    parameter_index = 0
+    invalid = True
+    failed = optimizer.update(differentiate, rate=0.001)
+    assert not failed.applied and failed.version == 1 and failed.gradient_norm is None
+    assert copies == list(range(tp))
+    assert operations == ["stage"] * 14 + ["read"]
+
+
 def test_decode_excludes_touched_pages_beyond_visible_prefix():
     session, _ = _make_verify_target()
     handle = session.admit("boundary", 0, 253)

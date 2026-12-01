@@ -292,17 +292,10 @@ class PackedAdam:
         self.version = 0
         self.epoch = 0
         self.failed = False
-        if callable(getattr(self.runtime, "copy_from_many", None)):
-            slots = len(self.layers) * len(self.parameters)
-            # Keep each [1, 8] output on a separate 64-byte device cache line.
-            self.diagnostic_bank = self._allocate((slots, 2, 16), self.ranks[:self.tp])
-            self.host = torch.empty((self.tp, slots, 2, 16), dtype=torch.float32)
-        else:
-            self.host = torch.empty((self.tp, 2, 8), dtype=torch.float32)
-            self.diagnostics = {
-                shared: tuple(self._allocate((1, 8), ranks) for _ in range(2))
-                for shared, ranks in ((True, self.ranks[:1]), (False, self.ranks[:self.tp]))
-            }
+        slots = len(self.layers) * len(self.parameters)
+        # Keep each [1, 8] output on a separate 64-byte device cache line.
+        self.diagnostic_bank = self._allocate((slots, 2, 16), self.ranks[:self.tp])
+        self.host = torch.empty((self.tp, slots, 2, 16), dtype=torch.float32)
 
     def _stack(self, shards, ranks):
         return self.stacked(shards, (len(shards), *shards[0].shape), ranks)
@@ -339,27 +332,18 @@ class PackedAdam:
                                   byte_offset=value.byte_offset + offset) for value in bank.shards[:lanes]]
             yield self._stack(shards, bank.worker_ids[:lanes])
 
-    def _stage(self, gradient, parameter, *, pending=None):
+    def _stage(self, gradient, parameter, pending):
         size, shared, _ = parameter.program_key
         bound = self._bind(gradient.layer, parameter)
         stage, _, _ = self.programs[parameter.program_key]
-        if pending is None:
-            sums, flags = self.diagnostics[shared]
-        else:
-            lanes = 1 if shared else self.tp
-            sums, flags = self._diagnostic_views(len(pending), lanes)
+        lanes = 1 if shared else self.tp
+        sums, flags = self._diagnostic_views(len(pending), lanes)
         source = gradient.parameter_gradients[parameter.name]
         devices = self.owners if shared else self.ranks
         flat = self._stack([self._flat(shard, size) for shard in source.shards], devices)
         self.epoch += 1
         self.runtime.run(stage, flat, bound.state, sums, flags, gradient.owner, self.epoch, config=self.config)
-        if pending is not None:
-            pending.append(lanes)
-            return
-        for lane, rank in enumerate(sums.worker_ids):
-            for out, tensor in zip(self.host[lane], (sums.shards[lane], flags.shards[lane]), strict=True):
-                self.runtime.copy_from(out.data_ptr(), tensor.data_ptr, out.nbytes, worker_id=rank)
-        return self._sum_diagnostics(self.host[:len(sums.worker_ids)])
+        pending.append(lanes)
 
     @staticmethod
     def _sum_diagnostics(host):
@@ -369,10 +353,14 @@ class PackedAdam:
             valid &= bool(flags.all())
         return norm_sq, valid
 
-    def _read_diagnostics(self, pending, read_many):
+    def _read_diagnostics(self, pending):
         bank = self.diagnostic_bank
-        read_many([(out.data_ptr(), tensor.data_ptr, out.nbytes, rank)
-                   for out, tensor, rank in zip(self.host, bank.shards, bank.worker_ids, strict=True)])
+        read_many = getattr(self.runtime, "copy_from_many", None)
+        if callable(read_many):
+            read_many([(out.data_ptr(), tensor.data_ptr, out.nbytes, rank)
+                       for out, tensor, rank in zip(self.host, bank.shards, bank.worker_ids, strict=True)])
+        else:
+            self.runtime.copy_stacked_from(bank, self.host)
         norm_sq, valid = 0., True
         for slot, lanes in enumerate(pending):
             partial, flags = self._sum_diagnostics(self.host[:lanes, slot, :, :8])
@@ -387,23 +375,17 @@ class PackedAdam:
         if not isfinite(rate) or rate <= 0 or not isfinite(max_norm) or max_norm <= 0:
             raise ValueError("Packed Adam requires a positive finite learning rate and clip norm")
         seen = []
-        norm_sq, finite, stage_seconds = 0., True, 0.
-        read_many = getattr(self.runtime, "copy_from_many", None)
-        pending = [] if callable(read_many) else None
+        stage_seconds = 0.
+        pending = []
 
         def consume(gradient):
-            nonlocal norm_sq, finite, stage_seconds
+            nonlocal stage_seconds
             if gradient.layer not in self.layers or gradient.layer in seen:
                 raise ValueError("Packed Adam requires one gradient for each trainable layer")
             start = perf_counter()
             for parameter in self.parameters:
                 source = prepare(gradient, parameter) if prepare is not None else gradient
-                if pending is None:
-                    partial, valid = self._stage(source, parameter)
-                    norm_sq += partial
-                    finite &= valid
-                else:
-                    self._stage(source, parameter, pending=pending)
+                self._stage(source, parameter, pending)
             stage_seconds += perf_counter() - start
             seen.append(gradient.layer)
 
@@ -414,10 +396,9 @@ class PackedAdam:
             return None
         if set(seen) != set(self.layers):
             raise ValueError("Packed Adam requires a complete suffix gradient")
-        if pending is not None:
-            start = perf_counter()
-            norm_sq, finite = self._read_diagnostics(pending, read_many)
-            stage_seconds += perf_counter() - start
+        start = perf_counter()
+        norm_sq, finite = self._read_diagnostics(pending)
+        stage_seconds += perf_counter() - start
         finite = finite and isfinite(norm_sq) and isfinite(loss.value)
         norm = sqrt(norm_sq) if finite else None
         clip = min(1., max_norm / (norm + 1e-6)) if finite else 0.
