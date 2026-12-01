@@ -142,9 +142,10 @@ def make_packed_attention_post_capture(block, last_layers, model, tp):
     import pypto.language as pl
     import pypto.language.distributed as pld
     from ..hc import hc_decode_mixes, hc_post_collapse
-    from ..o_proj import prefill_tp_output_all_reduce
+    from ..o_proj import _tp_output_all_reduce, TP_ROW_TILE
 
     hidden, copies = model.hidden_size, model.hc_mult
+    reduce_rows = min(block, TP_ROW_TILE)
     shapes = packed_attention_tape_shapes(block, last_layers, hidden, copies)
 
     residual_shape = shapes["attention_tape_residual"][0]
@@ -174,8 +175,10 @@ def make_packed_attention_post_capture(block, last_layers, model, tp):
         residual_mix = pl.create_tensor([block, copies, copies], dtype=pl.FP32)
         hc_decode_mixes(x_hc, function, scale, bias, next_premix, post, residual_mix, block)
         reduced = pl.create_tensor([block, hidden], dtype=pl.BF16)
-        prefill_tp_output_all_reduce(contribution, output_window, arrived, reduced, rank // tp * tp, rank % tp,
-                                     block, epoch, owner_rows=False)
+        _tp_output_all_reduce(
+            contribution, output_window, arrived, reduced, rank // tp * tp, rank % tp,
+            block, epoch, pl.cast(0, pl.INDEX), False, reduce_rows,
+        )
         hc_post_collapse(reduced, x_hc, post, residual_mix, next_premix, output, collapsed)
         if last_layers > 0:
             if rank == capture_owner and slot >= 0:

@@ -90,7 +90,7 @@ def main():
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--mask-token-id", type=int, required=True)
-    parser.add_argument("--block", type=int, choices=(8, 16, 32), default=16)
+    parser.add_argument("--block", type=int, choices=(4, 8, 16, 32), default=16)
     args = parser.parse_args()
     size = initialize(Checkpoint(args.checkpoint), args.output, args.mask_token_id, args.block)
     print(json.dumps(dict(head=str(args.output), weight_bytes=size)), flush=True)

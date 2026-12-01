@@ -36,16 +36,17 @@ def make_swa_attention(
 ):
     import pypto.language as pl
 
-    if block_size not in (8, 16, BLOCK):
-        raise ValueError("Orthrus Attention block width must be 8, 16 or 32")
+    if block_size not in (4, 8, 16, BLOCK):
+        raise ValueError("Orthrus Attention block width must be 4, 8, 16 or 32")
     if fused:
         if block_size != BLOCK:
             raise ValueError("The legacy fused SWA accepts K32")
         return _make_fused_swa_attention(heads, token_major_query=token_major_query)
 
-    # Cube needs complete 16-column fractals. K8 keeps eight live rows and
-    # masks the unused temporary columns before normalization.
+    # Cube needs complete 16-column fractals. Mask unused temporary columns.
     block_columns = max(16, block_size)
+    score_rows = max(8, block_size)
+    last_live_column = float(block_size - 1)
 
     masked_logit = -1e30
 
@@ -63,12 +64,14 @@ def make_swa_attention(
     ):
         # Run Cube and Vector tasks with explicit device-memory dependencies.
         # The former mixed-core SWA produced intermittent output errors.
-        local_scores = pl.create_tensor([heads * block_size, WINDOW], dtype=pl.FP32)
-        block_scores = pl.create_tensor([heads * block_size, block_columns], dtype=pl.FP32)
-        local_high = pl.create_tensor([heads * block_size, WINDOW], dtype=pl.BF16)
-        local_low = pl.create_tensor([heads * block_size, WINDOW], dtype=pl.BF16)
-        block_high = pl.create_tensor([heads * block_size, block_columns], dtype=pl.BF16)
-        block_low = pl.create_tensor([heads * block_size, block_columns], dtype=pl.BF16)
+        local_scores = pl.create_tensor([heads * score_rows, WINDOW], dtype=pl.FP32)
+        block_scores = pl.create_tensor([heads * score_rows, block_columns], dtype=pl.FP32)
+        local_high = pl.create_tensor([heads * score_rows, WINDOW], dtype=pl.BF16)
+        local_low = pl.create_tensor([heads * score_rows, WINDOW], dtype=pl.BF16)
+        block_high = pl.create_tensor([heads * score_rows, block_columns], dtype=pl.BF16)
+        block_low = pl.create_tensor([heads * score_rows, block_columns], dtype=pl.BF16)
+        if score_rows > block_size:
+            padded_lse = pl.create_tensor([heads * score_rows, 1], dtype=pl.FP32)
         with pl.spmd(heads, name_hint="orthrus_v41_swa_qk"):
             head = pl.tile.get_block_idx()
             if dense_window:
@@ -88,22 +91,30 @@ def make_swa_attention(
                             valid_shape=[length, HEAD_DIM],
                         )
 
-            row = head * block_size
+            row = head * score_rows
             if token_major_query:
                 q = pl.slice(query, [block_size, HEAD_DIM], [0, head * HEAD_DIM])
             else:
-                q = pl.slice(query, [block_size, HEAD_DIM], [row, 0])
+                q = pl.slice(query, [block_size, HEAD_DIM], [head * block_size, 0])
             local_scores[row:row + block_size, :] = pl.matmul(q, history, b_trans=True, out_dtype=pl.FP32)
             block_scores[row:row + block_size, :] = pl.matmul(q, temporary, b_trans=True, out_dtype=pl.FP32)
+            if score_rows > block_size:
+                local_scores[row + block_size:row + score_rows, :] = pl.full([block_size, WINDOW], pl.FP32, value=0.)
+                block_scores[row + block_size:row + score_rows, :] = pl.full([block_size, block_columns], pl.FP32, value=0.)
         with pl.spmd(heads, name_hint="orthrus_v41_swa_softmax"):
             head = pl.tile.get_block_idx()
-            row = head * block_size
-            local = pl.mul(pl.slice(local_scores, [block_size, WINDOW], [row, 0]), HEAD_DIM ** -0.5)
+            row = head * score_rows
+            local = pl.mul(pl.slice(local_scores, [score_rows, WINDOW], [row, 0]), HEAD_DIM ** -0.5)
             local = pl.col_expand_add(local, history_bias)
-            block = pl.mul(pl.slice(block_scores, [block_size, block_columns], [row, 0]), HEAD_DIM ** -0.5)
-            if block_size < block_columns:
-                mask = pl.full([1, block_columns], dtype=pl.FP32, value=0.0)
-                mask[0:1, 8:16] = pl.full([1, 8], dtype=pl.FP32, value=masked_logit)
+            block = pl.mul(pl.slice(block_scores, [score_rows, block_columns], [row, 0]), HEAD_DIM ** -0.5)
+            if block_size == 8:
+                legacy_mask = pl.full([1, block_columns], dtype=pl.FP32, value=0.0)
+                legacy_mask[0:1, 8:16] = pl.full([1, 8], dtype=pl.FP32, value=masked_logit)
+                block = pl.col_expand_add(block, legacy_mask)
+            elif block_size < block_columns:
+                columns = pl.arange(0, [1, block_columns], dtype=pl.INT32)
+                padding = pl.cmp(pl.cast(columns, pl.FP32), last_live_column, cmp_type=4)
+                mask = pl.mul(padding, masked_logit)
                 block = pl.col_expand_add(block, mask)
             sink_value = pl.read(sink, [head])
             # Normalize all visible rows together. The sink has zero value.
@@ -120,11 +131,25 @@ def make_swa_attention(
             # Accumulate its residual with a second BF16 Cube multiplication.
             local_lo = pl.cast(pl.sub(p_local, pl.cast(local_hi, pl.FP32)), pl.BF16, mode="rint")
             block_lo = pl.cast(pl.sub(p_block, pl.cast(block_hi, pl.FP32)), pl.BF16, mode="rint")
-            local_high[row:row + block_size, :] = local_hi
-            local_low[row:row + block_size, :] = local_lo
-            block_high[row:row + block_size, :] = block_hi
-            block_low[row:row + block_size, :] = block_lo
-            lse[row:row + block_size, 0:1] = pl.add(ref, pl.log(total))
+            local_high[row:row + score_rows, :] = local_hi
+            local_low[row:row + score_rows, :] = local_lo
+            block_high[row:row + score_rows, :] = block_hi
+            block_low[row:row + score_rows, :] = block_lo
+            normalizer = pl.add(ref, pl.log(total))
+            if score_rows > block_size:
+                padded_lse[row:row + score_rows, 0:1] = normalizer
+            else:
+                lse[row:row + block_size, 0:1] = normalizer
+        if score_rows > block_size:
+            flat_lse = pl.reshape(lse, [1, heads * block_size])
+            with pl.spmd((heads + 1) // 2, name_hint="orthrus_v41_swa_compact_lse"):
+                pair = pl.tile.get_block_idx()
+                values = pl.tile.full([1, 8], dtype=pl.FP32, value=0.)
+                live = pl.min(8, heads * block_size - pair * 8)
+                for lane in pl.range(live):
+                    source = (pair * 2 + lane // block_size) * score_rows + lane % block_size
+                    pl.tile.write(values, [0, lane], pl.read(padded_lse, [source, 0]))
+                pl.store(pl.set_validshape(values, 1, live), [0, pair * 8], flat_lse)
         with pl.spmd(heads, name_hint="orthrus_v41_swa_pv"):
             head = pl.tile.get_block_idx()
             if dense_window:
@@ -144,7 +169,7 @@ def make_swa_attention(
                             valid_shape=[length, HEAD_DIM],
                         )
 
-            row = head * block_size
+            row = head * score_rows
             local_hi = pl.slice(local_high, [block_size, WINDOW], [row, 0])
             local_lo = pl.slice(local_low, [block_size, WINDOW], [row, 0])
             block_hi = pl.slice(block_high, [block_size, block_columns], [row, 0])
@@ -152,7 +177,8 @@ def make_swa_attention(
             value = pl.matmul(local_hi, history, out_dtype=pl.FP32)
             value = pl.matmul_acc(value, block_hi, temporary)
             value = pl.matmul_acc(value, local_lo, history)
-            output[row:row + block_size, :] = pl.matmul_acc(value, block_lo, temporary)
+            target = head * block_size
+            output[target:target + block_size, :] = pl.matmul_acc(value, block_lo, temporary)
         return output, lse
 
     return attention

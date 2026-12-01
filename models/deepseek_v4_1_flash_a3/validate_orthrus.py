@@ -95,7 +95,7 @@ def main():
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--graphs", type=Path, required=True)
     parser.add_argument("--devices", required=True, help="Comma-separated local runtime IDs in rank order")
-    parser.add_argument("--width", type=int, choices=(8, 16), default=8)
+    parser.add_argument("--width", type=int, choices=(4, 8, 16), default=8)
     args = parser.parse_args()
     devices = [int(device) for device in args.devices.split(",")]
     if len(devices) != C.EP_SIZE or len(set(devices)) != C.EP_SIZE or min(devices) < 0:

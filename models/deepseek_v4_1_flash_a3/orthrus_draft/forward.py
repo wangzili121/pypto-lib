@@ -30,12 +30,12 @@ def make_packed_draft_graph(pages, c1a_bucket, c2a_bucket, block, *, last_layers
     from .. import decode_fwd as native
     from ..moe import RECV_TILE
 
-    if block not in (8, 16, 32):
-        raise ValueError("The whole-model draft graph supports K8, K16 and K32")
+    if block not in (4, 8, 16, 32):
+        raise ValueError("The whole-model draft graph supports K4, K8, K16 and K32")
     capacity = max(16, block)
     m = native.M
     ep, tp, layers = native.EP_SIZE, native.TP_SIZE, m.num_hidden_layers
-    if not 0 <= last_layers <= layers or (block == 8 and last_layers):
+    if not 0 <= last_layers <= layers or (block < 16 and last_layers):
         raise ValueError("Packed draft tape must cover a suffix of the model")
     hidden, mix, mix_width, mix_input = m.hidden_size, m.hc_mult, m.mix_hc, m.hc_dim
     dim, latent, heads = m.head_dim, m.q_lora_rank, native.LOCAL_H

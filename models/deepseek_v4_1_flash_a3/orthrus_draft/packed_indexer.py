@@ -75,13 +75,18 @@ def make_packed_draft_indexer(physical_pages, bucket, ratio, block_size, *, tabl
         lengths: pl.Tensor[[block_size], pl.INT32],
         ready: pl.Scalar[pl.TASK_ID],
     ):
-        result_lengths = pl.reshape(lengths, [1, block_size])
-        with pl.spmd(block_size // 8, name_hint="orthrus_index_lengths", deps=[ready]):
-            begin = pl.tile.get_block_idx() * 8
-            values = pl.tile.full([1, 8], dtype=pl.INT32, value=0)
-            for lane in pl.range(8):
-                pl.tile.write(values, [0, lane], pl.read(counts, [begin + lane, 0]))
-            pl.store(values, [0, begin], result_lengths)
+        if block_size < 8:
+            for _ in pl.spmd(1, name_hint="orthrus_short_index_lengths", deps=[ready]):
+                for lane in pl.range(block_size):
+                    pl.write(lengths, [lane], pl.read(counts, [lane, 0]))
+        else:
+            result_lengths = pl.reshape(lengths, [1, block_size])
+            with pl.spmd(block_size // 8, name_hint="orthrus_index_lengths", deps=[ready]):
+                begin = pl.tile.get_block_idx() * 8
+                values = pl.tile.full([1, 8], dtype=pl.INT32, value=0)
+                for lane in pl.range(8):
+                    pl.tile.write(values, [0, lane], pl.read(counts, [begin + lane, 0]))
+                pl.store(values, [0, begin], result_lengths)
 
     @pl.jit
     def select(

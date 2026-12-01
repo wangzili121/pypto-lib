@@ -64,7 +64,7 @@ def read_head(checkpoint, head, block):
             or role not in ("initialized-plumbing", "trained") or type(mask_token) is not int
             or not 0 <= mask_token < FLASH.vocab_size):
         raise ValueError("Unsupported Orthrus head exchange contract")
-    if manifest["block_size"] not in (8, 16, 32):
+    if manifest["block_size"] not in (4, 8, 16, 32):
         raise ValueError("Invalid Orthrus head block size")
     if manifest["block_size"] != block and role == "trained":
         raise ValueError("Orthrus head block size differs from the draft graph")

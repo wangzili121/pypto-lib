@@ -37,10 +37,10 @@ class DraftGeometry:
     last_layers: int = 0
 
     def __post_init__(self):
-        if self.block not in (8, 16, 32) or not self.block <= self.context <= INDEX_CAPACITIES[-1] or self.slots <= 0:
+        if self.block not in (4, 8, 16, 32) or not self.block <= self.context <= INDEX_CAPACITIES[-1] or self.slots <= 0:
             raise ValueError("Invalid A3 draft geometry")
-        if self.block == 8 and self.last_layers:
-            raise ValueError("K8 Draft currently supports frozen-head inference")
+        if self.block < 16 and self.last_layers:
+            raise ValueError("K4 and K8 Draft currently support frozen-head inference")
         if not 0 <= self.last_layers <= C.FLASH.num_hidden_layers - max(C.FLASH.engram_layer_ids):
             raise ValueError("The suffix must stop at or after the last Engram layer")
 
