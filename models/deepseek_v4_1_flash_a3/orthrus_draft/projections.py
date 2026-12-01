@@ -229,6 +229,8 @@ def make_packed_draft_output_tape(block, last_layers):
     groups, rank, hidden = model.o_groups // tp, model.o_lora_rank, model.hidden_size
     width, middle, phase = heads * dim, groups * rank, model.qk_rope_head_dim // 2
     tape_rows = max(1, last_layers * block)
+    # Wider blocks already provide enough tasks with eight heads per task.
+    heads_per_task = 4 if block < 16 else 8
 
     @pl.jit.inline(auto_scope=False)
     def project(
@@ -245,10 +247,12 @@ def make_packed_draft_output_tape(block, last_layers):
     ):
         attended = pl.create_tensor([block, width], dtype=pl.BF16)
         if head_major != 0:
-            for task in pl.spmd(block * heads, name_hint="orthrus_swa_to_wo"):
-                token, head = task // heads, task % heads
-                head_values = pl.load(attention, [head * block + token, 0], [1, dim])
-                pl.store(pl.cast(head_values, pl.BF16, mode="rint"), [token, head * dim], attended)
+            for task in pl.spmd(block * (heads // heads_per_task), name_hint="orthrus_swa_to_wo"):
+                token = task % block
+                first_head = task // block * heads_per_task
+                for head in pl.range(first_head, first_head + heads_per_task):
+                    head_values = pl.load(attention, [head * block + token, 0], [1, dim])
+                    pl.store(pl.cast(head_values, pl.BF16, mode="rint"), [token, head * dim], attended)
         else:
             flat = pl.reshape(attention, [block, width])
             for token in pl.spmd(block, name_hint="orthrus_context_to_wo"):

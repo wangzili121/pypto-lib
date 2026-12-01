@@ -93,6 +93,59 @@ def make_packed_ffn_post_vjp(block, last_layers, rows, hidden, copies, dp, tp):
     mix_shape = shapes["ffn_tape_mixes"][0]
     vector_shape = shapes["ffn_tape_vectors"][0]
 
+    @pl.jit.inline(auto_scope=False)
+    def data_vjp(
+        incoming: pl.Tensor, mixes: pl.Tensor,
+        grad_value: pl.Out[pl.Tensor], grad_residual: pl.Out[pl.Tensor],
+        row: pl.Scalar[pl.INDEX], slot: pl.Scalar[pl.INT32], active: pl.Scalar[pl.INT32],
+    ):
+        mix_row = slot * block + row
+        dvalue = pl.full([1, hidden], dtype=pl.FP32, value=0.)
+        if row < active:
+            for target in pl.range(copies):
+                dy = pl.slice(incoming, [1, hidden], [row * copies + target, 0])
+                dvalue = pl.add(dvalue, pl.mul(dy, pl.read(mixes, [mix_row, copies + target])))
+        grad_value[row:row + 1, :] = dvalue
+        for source in pl.range(copies):
+            dresidual = pl.full([1, hidden], dtype=pl.FP32, value=0.)
+            if row < active:
+                for target in pl.range(copies):
+                    dy = pl.slice(incoming, [1, hidden], [row * copies + target, 0])
+                    column = 2 * copies + source * copies + target
+                    dresidual = pl.add(dresidual, pl.mul(dy, pl.read(mixes, [mix_row, column])))
+            dest = row * copies + source
+            grad_residual[dest:dest + 1, :] = dresidual
+        return grad_value, grad_residual
+
+    @pl.jit.inline(auto_scope=False)
+    def mix_vjp(
+        incoming: pl.Tensor, residual: pl.Tensor, vectors: pl.Tensor, grad_pre: pl.Tensor,
+        grad_mixes: pl.Out[pl.Tensor],
+        row: pl.Scalar[pl.INDEX], slot: pl.Scalar[pl.INT32], active: pl.Scalar[pl.INT32],
+    ):
+        gradients = pl.tile.full([1, 32], dtype=pl.FP32, value=0.)
+        if row < active:
+            value_row = slot * (2 * block + local) + block + row
+            value = pl.cast(pl.slice(vectors, [1, hidden], [value_row, 0]), pl.FP32)
+            ones = pl.full([8, 8], dtype=pl.FP32, value=1.)
+            for target in pl.range(copies):
+                dy = pl.slice(incoming, [1, hidden], [row * copies + target, 0])
+                product = pl.reshape(pl.mul(dy, value), [8, hidden // 8])
+                partial = pl.row_expand_mul(ones, pl.row_sum(product))
+                dot = pl.row_sum(pl.transpose(partial, 0, 1))
+                pl.tile.write(gradients, [0, target], pl.read(grad_pre, [row, target]))
+                pl.tile.write(gradients, [0, copies + target], pl.read(dot, [0, 0]))
+                for source in pl.range(copies):
+                    residual_row = (slot * block + row) * copies + source
+                    x = pl.slice(residual, [1, hidden], [residual_row, 0])
+                    product = pl.reshape(pl.mul(dy, x), [8, hidden // 8])
+                    partial = pl.row_expand_mul(ones, pl.row_sum(product))
+                    dot = pl.row_sum(pl.transpose(partial, 0, 1))
+                    column = 2 * copies + source * copies + target
+                    pl.tile.write(gradients, [0, column], pl.read(dot, [0, 0]))
+        pl.store(gradients, [row, 0], grad_mixes)
+        return grad_mixes
+
     @pl.jit
     def reverse(
         residual: pl.Tensor[residual_shape, pl.FP32],
@@ -106,47 +159,25 @@ def make_packed_ffn_post_vjp(block, last_layers, rows, hidden, copies, dp, tp):
         slot: pl.Scalar[pl.INT32], active: pl.Scalar[pl.INT32],
     ):
         incoming = pl.reshape(grad_hidden, [rows * copies, hidden])
-        with pl.spmd(block, name_hint="orthrus_packed_ffn_post_data_vjp"):
-            row = pl.tile.get_block_idx()
-            mix_row = slot * block + row
-            dvalue = pl.full([1, hidden], dtype=pl.FP32, value=0.)
-            if row < active:
-                for target in pl.range(copies):
-                    dy = pl.slice(incoming, [1, hidden], [row * copies + target, 0])
-                    dvalue = pl.add(dvalue, pl.mul(dy, pl.read(mixes, [mix_row, copies + target])))
-            grad_value[row:row + 1, :] = dvalue
-            for source in pl.range(copies):
-                dresidual = pl.full([1, hidden], dtype=pl.FP32, value=0.)
-                if row < active:
-                    for target in pl.range(copies):
-                        dy = pl.slice(incoming, [1, hidden], [row * copies + target, 0])
-                        column = 2 * copies + source * copies + target
-                        dresidual = pl.add(dresidual, pl.mul(dy, pl.read(mixes, [mix_row, column])))
-                dest = row * copies + source
-                grad_residual[dest:dest + 1, :] = dresidual
-        with pl.spmd(block, name_hint="orthrus_packed_ffn_post_mix_vjp"):
-            row = pl.tile.get_block_idx()
-            gradients = pl.tile.full([1, 32], dtype=pl.FP32, value=0.)
-            if row < active:
-                value_row = slot * (2 * block + local) + block + row
-                value = pl.cast(pl.slice(vectors, [1, hidden], [value_row, 0]), pl.FP32)
-                ones = pl.full([8, 8], dtype=pl.FP32, value=1.)
-                for target in pl.range(copies):
-                    dy = pl.slice(incoming, [1, hidden], [row * copies + target, 0])
-                    product = pl.reshape(pl.mul(dy, value), [8, hidden // 8])
-                    partial = pl.row_expand_mul(ones, pl.row_sum(product))
-                    dot = pl.row_sum(pl.transpose(partial, 0, 1))
-                    pl.tile.write(gradients, [0, target], pl.read(grad_pre, [row, target]))
-                    pl.tile.write(gradients, [0, copies + target], pl.read(dot, [0, 0]))
-                    for source in pl.range(copies):
-                        residual_row = (slot * block + row) * copies + source
-                        x = pl.slice(residual, [1, hidden], [residual_row, 0])
-                        product = pl.reshape(pl.mul(dy, x), [8, hidden // 8])
-                        partial = pl.row_expand_mul(ones, pl.row_sum(product))
-                        dot = pl.row_sum(pl.transpose(partial, 0, 1))
-                        column = 2 * copies + source * copies + target
-                        pl.tile.write(gradients, [0, column], pl.read(dot, [0, 0]))
-            pl.store(gradients, [row, 0], grad_mixes)
+        if block == 16:
+            # Data and coefficient gradients are independent. Keep both sets of
+            # tasks in one dispatch and clear the inactive coefficient rows.
+            with pl.spmd(block + active, name_hint="orthrus_packed_ffn_post_vjp"):
+                task = pl.tile.get_block_idx()
+                if task < block:
+                    data_vjp(incoming, mixes, grad_value, grad_residual, task, slot, active)
+                    if task >= active:
+                        padding = pl.tile.full([1, 32], dtype=pl.FP32, value=0.)
+                        pl.store(padding, [task, 0], grad_mixes)
+                else:
+                    mix_vjp(incoming, residual, vectors, grad_pre, grad_mixes, task - block, slot, active)
+        else:
+            with pl.spmd(block, name_hint="orthrus_packed_ffn_post_data_vjp"):
+                data_row = pl.tile.get_block_idx()
+                data_vjp(incoming, mixes, grad_value, grad_residual, data_row, slot, active)
+            with pl.spmd(block, name_hint="orthrus_packed_ffn_post_mix_vjp"):
+                mix_row = pl.tile.get_block_idx()
+                mix_vjp(incoming, residual, vectors, grad_pre, grad_mixes, mix_row, slot, active)
         return grad_value, grad_residual, grad_mixes
 
     @pl.jit.host

@@ -259,16 +259,20 @@ class PackedSession:
         initial = torch.zeros((capacity, C.FLASH.hc_mult), dtype=torch.float32)
         initial[:, 0] = 1
         engram = torch.zeros((2, capacity, template["engram_lookup"].shape[-1]), dtype=torch.bfloat16)
-        if lookups:
+        if len(lookups) == 1:
+            engram[:, :count].copy_(lookups[0])
+        elif lookups:
             engram[:, :count] = torch.cat(lookups, dim=1)
+        window_slots = pad(slots)
         values.update(embedding=pad(emb, 0), initial_pre=initial, engram_lookup=engram,
                       logit_rows=rows, c2a_index_block_table=half, c1a_index_block_table=table,
-                      state_block_table=state, c1a_compressed_slots=pad(slots),
+                      state_block_table=state, c1a_compressed_slots=window_slots,
                       c2a_compressed_slots=pad(compressed))
-        for name, value in (("window_slots", pad(slots)), ("window_indices", pad(window)),
+        for name, value in (("window_slots", window_slots), ("window_indices", pad(window)),
                             ("position_ids", pad(pos)), ("token_to_req_indices", pad(req)),
                             ("query_start_loc", starts)):
-            values[name] = torch.stack((value, value))
+            # Decode reads only the first of the two Prefill metadata stages.
+            values[name] = value.unsqueeze(0) if index else torch.stack((value, value))
         if index:
             values.update(freqs_cos=g.rope_tables[0], freqs_sin=g.rope_tables[1])
             # Decode staging copies the expanded view into its contiguous rank images.
