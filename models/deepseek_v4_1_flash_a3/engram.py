@@ -438,16 +438,25 @@ class HostEngram:
         Unused token rows are zero-padded. Pass commit=False for speculative reads.
         """
 
-        if len(token_ids) > capacity or capacity <= 0:
+        count = len(token_ids)
+        if count > capacity or capacity <= 0:
             raise ValueError("Engram rows must fit the current-token capacity")
         hashes = self.hash_ids(token_ids, start_pos, request_id=request_id, commit=commit)
         layers = len(M.engram_layer_ids)
         width = self.primes.shape[1] * M.engram_head_dim
-        result = torch.zeros((layers, capacity, width), dtype=torch.bfloat16)
+        # Each live row is overwritten below. Only a padded request needs zeros.
+        allocate = torch.empty if count == capacity else torch.zeros
+        result = allocate((layers, capacity, width), dtype=torch.bfloat16)
         for slot, layer in enumerate(M.engram_layer_ids):
             prefix = f"layers.{layer}.engram.embed."
             row_ids = hashes[slot].flatten()
-            repeated = len(token_ids) > 1 and hashes[slot, :, 0].unique().numel() * 2 <= len(token_ids)
+            repeated = False
+            if count > 1:
+                first_column = hashes[slot, :, 0]
+                # Draft and small Verify blocks can count a handful of host IDs
+                # without invoking the tensor sort in unique().
+                distinct = len(set(first_column.tolist())) if count <= 8 else first_column.unique().numel()
+                repeated = distinct * 2 <= count
             if repeated:
                 row_ids, restore = torch.unique(row_ids, return_inverse=True)
             rows = self.checkpoint.tensor_rows(prefix + "weight", row_ids)
@@ -458,7 +467,7 @@ class HostEngram:
                 raise ValueError(f"unsupported native Engram table scales: {prefix}scale")
             groups = rows.unflatten(-1, (-1, 32))
             decoded = (groups * scales.unsqueeze(-1)).bfloat16().flatten(1)
-            dest = result[slot, :len(token_ids)].view(-1, M.engram_head_dim)
+            dest = result[slot, :count].view(-1, M.engram_head_dim)
             if repeated:
                 torch.index_select(decoded, 0, restore, out=dest)
             else:

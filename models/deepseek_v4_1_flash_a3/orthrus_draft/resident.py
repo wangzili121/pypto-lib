@@ -155,6 +155,7 @@ class ResidentDraft:
         self.capture_banks = {}
         head_banks, manifest, self.resident_head_bytes = bind_head(g.runtime, head, C.EP_SIZE, C.TP_SIZE, artifact)
         self.mask_token_id = manifest["mask_token_id"]
+        self._prepare_staging_constants()
         tapes = {
             **packed_ffn_tape_shapes(block, self.last_layers, C.TP_SIZE, model.hidden_size, model.hc_mult),
             **packed_attention_tape_shapes(block, self.last_layers, model.hidden_size, model.hc_mult),
@@ -208,34 +209,49 @@ class ResidentDraft:
             self.arguments.append(value)
         g.runtime.run(program, *self.arguments, 0, config=g.config)
 
+    def _prepare_staging_constants(self):
+        """Seed the peer image with data shared by every Draft round."""
+        g = self.graphs
+        image = self.inputs.fields[1]
+        mask = self.mask_token_id
+        self._logit_rows = torch.arange(C.MAX_LOGIT_ROWS, dtype=torch.int32)
+        image["pre_mix"].copy_(self.inputs.fields[0]["pre_mix"])
+        image["draft_embeddings"][1].copy_(g.weights.lookup_rows(torch.tensor([mask], dtype=torch.int64))[0])
+        prefix = draft_engram_prefix_rows(self.geometry.block)
+        self._live_engram_rows = min(prefix, C.FLASH.engram_max_ngram_size)
+        if prefix > self._live_engram_rows:
+            # The last row's longest n-gram consists exclusively of mask IDs.
+            masked = g.engram.lookup([mask] * self._live_engram_rows, self._live_engram_rows, commit=False)
+            image["engram_rows"][:, -1].copy_(masked[:, -1])
+
     def _stage(self, handle, position, pages, anchor, candidates):
         block = self.geometry.block
         g = self.graphs
-        embeddings = g.weights.lookup_rows(torch.tensor([anchor, self.mask_token_id], dtype=torch.int64))
-        prefix = draft_engram_prefix_rows(block)
+        embedding = g.weights.lookup_rows(torch.tensor([anchor], dtype=torch.int64))[0]
+        prefix = self._live_engram_rows
         provisional = [anchor] + [self.mask_token_id] * (prefix - 1)
         engram = g.engram.lookup(provisional, prefix, position, request_id=handle, commit=False)
         window = packed_swa_controls(pages, position, self.geometry.pages)
-        page_table = torch.as_tensor(pages, dtype=torch.int32)
-        bucket = self.geometry.buckets[0]
-        index = [packed_index_prefix(page_table, position, ratio, bucket=bucket) for ratio in (1, 2)]
+        _, physical, visible = packed_index_prefix(pages, position, 1, bucket=self.geometry.buckets[0])
+        half_visible = visible // 2
+        half_pages = (half_visible + C.BLOCK_SIZE - 1) // C.BLOCK_SIZE
         image = self.inputs.fields[1]
-        image["draft_embeddings"].copy_(embeddings)
-        image["pre_mix"].copy_(self.inputs.fields[0]["pre_mix"])
-        image["engram_rows"].copy_(engram)
+        image["draft_embeddings"][0].copy_(embedding)
+        image["engram_rows"][:, :prefix].copy_(engram)
         for name, table in zip(("draft_cos", "draft_sin"), g.rope_tables, strict=True):
             image[name][:, :block].copy_(table[:, position:position + block])
         for name, value in zip(("window_rows", "window_starts", "window_spans", "window_bias"), window, strict=True):
             image[name].copy_(value)
-        for family, (_, physical, visible) in zip(("c1a", "c2a"), index, strict=True):
+        for family, prefix_pages, length in (("c1a", physical, visible),
+                                             ("c2a", physical[:half_pages], half_visible)):
             table = image[f"{family}_table"].fill_(-1)
-            table[0, :physical.numel()].copy_(physical)
-            image[f"{family}_visible"].fill_(visible)
+            table[0, :prefix_pages.numel()].copy_(prefix_pages)
+            image[f"{family}_visible"].fill_(length)
         # The TP owner and peers share inputs, including padding. Only the owner
         # emits logits, so patch its indices after copying the peer image.
         self.inputs.images[2].copy_(self.inputs.images[1])
         indices = self.inputs.fields[2]["logit_row_indices"]
-        indices[:candidates] = torch.arange(candidates, dtype=torch.int32)
+        indices[:candidates].copy_(self._logit_rows[:candidates])
 
     def _upload_ranks(self, ranks, owner, *, capture_owner=False):
         upload = self.inputs.upload
