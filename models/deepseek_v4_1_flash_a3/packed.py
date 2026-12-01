@@ -271,7 +271,8 @@ class PackedSession:
             values[name] = torch.stack((value, value))
         if index:
             values.update(freqs_cos=g.rope_tables[0], freqs_sin=g.rope_tables[1])
-            values = prepare_decode_inputs(values)
+            # Decode staging copies the expanded view into its contiguous rank images.
+            values = prepare_decode_inputs(values, contiguous_hidden=False)
         else:
             order = pad(torch.arange(count, dtype=torch.int32))
             values.update(counts=torch.tensor([count, count], dtype=torch.int32),

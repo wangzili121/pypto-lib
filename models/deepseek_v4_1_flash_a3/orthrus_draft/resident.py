@@ -66,7 +66,10 @@ class DraftGeometry:
     def compile(self, directory, config):
         from dataclasses import replace
 
-        entry = make_packed_draft_graph(self.pages, *self.buckets, self.block, last_layers=self.last_layers)
+        # Each DP group supplies one page table and one visible prefix for the whole block.
+        entry = make_packed_draft_graph(
+            self.pages, *self.buckets, self.block, last_layers=self.last_layers, single_request_prefix=True,
+        )
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=False)
         program = entry.compile(config=replace(config, save_kernels=True, save_kernels_dir=str(directory.resolve())))

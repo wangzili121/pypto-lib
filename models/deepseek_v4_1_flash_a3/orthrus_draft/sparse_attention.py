@@ -17,8 +17,10 @@ HEAD_TILE = 16
 PARTS = TOPK // TILE
 
 
-def make_sparse_attention(*, head_major_swa=False, block_size=BLOCK, gathered_selection=False):
+def make_sparse_attention(*, head_major_swa=False, block_size=BLOCK, gathered_selection=False, shared_prefix=False):
     import pypto.language as pl
+
+    gathered_stride = 0 if shared_prefix else TOPK
 
     @pl.jit
     def attend(
@@ -54,7 +56,8 @@ def make_sparse_attention(*, head_major_swa=False, block_size=BLOCK, gathered_se
             if offset < count:
                 kv = pl.create_l1([TILE, HEAD_DIM], pl.BF16)
                 if gathered_selection:
-                    kv = pl.gather_row(kv, pages, [0, 0], [token * TOPK + offset, 0], [TILE, HEAD_DIM])
+                    source = token * gathered_stride + offset
+                    kv = pl.gather_row(kv, pages, [0, 0], [source, 0], [TILE, HEAD_DIM])
                 else:
                     kv = pl.gather_row(kv, zeros, [0, 0], [0, 0], [TILE, HEAD_DIM])
                     for row in pl.range(pl.min(TILE, count - offset)):

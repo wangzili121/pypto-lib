@@ -23,7 +23,7 @@ from .attention_history import (
 )
 
 
-def make_packed_draft_graph(pages, c1a_bucket, c2a_bucket, block, *, last_layers=0):
+def make_packed_draft_graph(pages, c1a_bucket, c2a_bucket, block, *, last_layers=0, single_request_prefix=False):
     """Compile the 40-layer rank program for one fixed-width draft request per DP group."""
     import pypto.language as pl
     import pypto.language.distributed as pld
@@ -89,10 +89,13 @@ def make_packed_draft_graph(pages, c1a_bucket, c2a_bucket, block, *, last_layers
     # Native C1A/C2A share the DSL's table-width variable. Pad only the
     # metadata and keep C2A's score and Top-K arenas half-width.
     c2a = inline(make_packed_draft_indexer(pages, c2a_bucket, 2, block, table_bucket=c1a_bucket))
+    ordered_prefix = max(c1a_bucket, c2a_bucket) <= index_topk
+    shared_prefix = single_request_prefix and ordered_prefix
+    history_rows = index_topk if shared_prefix else block * index_topk
     gather_history = make_packed_selection_gather(
-        pages, block, ordered_prefix=max(c1a_bucket, c2a_bucket) <= index_topk,
+        pages, block, ordered_prefix=ordered_prefix, shared_prefix=shared_prefix,
     )
-    attend_history = make_packed_gathered_attention(pages, block)
+    attend_history = make_packed_gathered_attention(pages, block, shared_prefix=shared_prefix)
     retain_history = True
     history_groups = 8 if retain_history else 1
     post = make_packed_attention_post_capture(block, last_layers, m, tp)
@@ -171,7 +174,7 @@ def make_packed_draft_graph(pages, c1a_bucket, c2a_bucket, block, *, last_layers
         selected: pl.Tensor[[block, index_topk], pl.INT32],
         lengths: pl.Tensor[[block], pl.INT32],
         mask: pl.Tensor[[block, index_topk], pl.FP32],
-        history_banks: pl.InOut[pl.Tensor[[history_groups, block * index_topk, dim], pl.BF16]],
+        history_banks: pl.InOut[pl.Tensor[[history_groups, history_rows, dim], pl.BF16]],
         count: pl.Scalar[pl.INT32],
         group: pl.Scalar[pl.INT32],
         layer: pl.Scalar[pl.INDEX],
@@ -389,7 +392,7 @@ def make_packed_draft_graph(pages, c1a_bucket, c2a_bucket, block, *, last_layers
         lengths = pl.create_tensor([block], dtype=pl.INT32)
         mask = pl.create_tensor([block, index_topk], dtype=pl.FP32)
         # A group's writer must not overwrite rows still read by another group's queued tasks.
-        history_banks = pl.create_tensor([history_groups, block * index_topk, dim], dtype=pl.BF16)
+        history_banks = pl.create_tensor([history_groups, history_rows, dim], dtype=pl.BF16)
         for layer in pl.range(layers):
             with pl.scope():
                 h_attention = pl.create_tensor([block, mix, hidden], dtype=pl.FP32)

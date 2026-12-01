@@ -226,11 +226,11 @@ def decode_cache_views(cache_state):
     return {target: cache_state[source].flatten(0, 1) for target, source in DECODE_CACHE_NAMES.items()}
 
 
-def prepare_decode_inputs(values):
+def prepare_decode_inputs(values, *, contiguous_hidden=True):
     """Lower one TP member's current prefill metadata to the decode input contract."""
-    embedding = values["embedding"].float()
+    hidden = values["embedding"].float()[:, None, :].expand(-1, M.hc_mult, -1)
     result = {
-        "x_hc": embedding[:, None, :].expand(-1, M.hc_mult, -1).contiguous(),
+        "x_hc": hidden.contiguous() if contiguous_hidden else hidden,
         "pre_mix": values["initial_pre"], "engram_lookup": values["engram_lookup"],
         "logit_row_indices": values["logit_rows"],
     }

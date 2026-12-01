@@ -67,11 +67,13 @@ def make_packed_swa_chain(physical_pages, heads, block_size):
     return attend
 
 
-def make_packed_selection_gather(compressed_pages, block_size, *, ordered_prefix=False):
+def make_packed_selection_gather(compressed_pages, block_size, *, ordered_prefix=False, shared_prefix=False):
     import pypto.language as pl
 
+    query_count = 1 if shared_prefix else block_size
+    bank_rows = query_count * TOPK
     gather_entry = make_packed_history_gather(
-        "fp4", compressed_pages, block_size * TOPK, queries=block_size, ordered_prefix=ordered_prefix,
+        "fp4", compressed_pages, bank_rows, queries=query_count, ordered_prefix=ordered_prefix,
     )
     gather = pl.jit.inline(auto_scope=False)(gather_entry._func)
 
@@ -79,20 +81,29 @@ def make_packed_selection_gather(compressed_pages, block_size, *, ordered_prefix
     def gather_selection(
         compressed: pl.Tensor, compressed_scales: pl.Tensor, compressed_lookup: pl.Tensor,
         selected_rows: pl.Tensor[[block_size, TOPK], pl.INT32], lengths: pl.Tensor[[block_size], pl.INT32],
-        bank: pl.Out[pl.Tensor[[block_size * TOPK, HEAD_DIM], pl.BF16]],
+        bank: pl.Out[pl.Tensor[[bank_rows, HEAD_DIM], pl.BF16]],
     ):
-        tiles = pl.reshape(selected_rows, [block_size * TOPK // ROW_TILE, ROW_TILE])
-        return gather(compressed, compressed_scales, tiles, lengths, compressed_lookup, bank)
+        if shared_prefix:
+            prefix = pl.slice(selected_rows, [1, TOPK], [0, 0])
+            tiles = pl.reshape(prefix, [TOPK // ROW_TILE, ROW_TILE])
+            prefix_length = pl.slice(lengths, [1], [0])
+            return gather(compressed, compressed_scales, tiles, prefix_length, compressed_lookup, bank)
+        else:
+            tiles = pl.reshape(selected_rows, [bank_rows // ROW_TILE, ROW_TILE])
+            return gather(compressed, compressed_scales, tiles, lengths, compressed_lookup, bank)
 
     return gather_selection
 
 
-def make_packed_gathered_attention(window_pages, block_size):
+def make_packed_gathered_attention(window_pages, block_size, *, shared_prefix=False):
     """Use an already decoded compressed selection and a layer-local SWA window."""
     import pypto.language as pl
 
     swa_entry = make_packed_swa_chain(window_pages, HEAD_TILE, block_size)
-    sparse_entry = make_sparse_attention(head_major_swa=True, block_size=block_size, gathered_selection=True)
+    sparse_entry = make_sparse_attention(
+        head_major_swa=True, block_size=block_size, gathered_selection=True, shared_prefix=shared_prefix,
+    )
+    bank_rows = TOPK if shared_prefix else block_size * TOPK
     swa = pl.jit.inline(auto_scope=False)(swa_entry._func)
     sparse = pl.jit.inline(auto_scope=False)(sparse_entry._func)
 
@@ -100,7 +111,7 @@ def make_packed_gathered_attention(window_pages, block_size):
     def attend(
         window: pl.Tensor, window_scales: pl.Tensor, window_lookup: pl.Tensor,
         window_rows: pl.Tensor, window_starts: pl.Tensor, spans: pl.Tensor, window_bias: pl.Tensor,
-        bank: pl.Tensor[[block_size * TOPK, HEAD_DIM], pl.BF16],
+        bank: pl.Tensor[[bank_rows, HEAD_DIM], pl.BF16],
         selected_rows: pl.Tensor[[block_size, TOPK], pl.INT32],
         lengths: pl.Tensor[[block_size], pl.INT32], selection_bias: pl.Tensor,
         query: pl.Tensor, temporary: pl.Tensor, sink: pl.Tensor, zeros: pl.Tensor,
