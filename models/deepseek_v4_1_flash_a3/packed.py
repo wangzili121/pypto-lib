@@ -175,7 +175,7 @@ class PackedSession:
         return result
 
     def verify_batch(self, queries, *, teacher=None):
-        """Verify blocks and replace each teacher row limit (or None) with committed logits."""
+        """Verify blocks and return committed logits to provided teacher buffers or row limits."""
         self._ready()
         inputs = [(handle, (anchor, *candidates)) for handle, anchor, candidates in queries]
         _, groups = self._group_queries(1, inputs, verify=True)
@@ -190,8 +190,12 @@ class PackedSession:
                     consumed = len(results[handle].tokens)
                     if teacher is not None and handle in teacher:
                         limit = teacher[handle]
-                        count = consumed if limit is None else min(consumed, limit)
-                        teacher[handle] = self._read_logits(dp * C.TP_SIZE, row, count)
+                        if isinstance(limit, torch.Tensor):
+                            count = min(consumed, len(limit))
+                            teacher[handle] = self._read_logits(dp * C.TP_SIZE, row, count, out=limit[:count])
+                        else:
+                            count = consumed if limit is None else min(consumed, limit)
+                            teacher[handle] = self._read_logits(dp * C.TP_SIZE, row, count)
                     record.committed += consumed
                     # Cache metadata only exposes the committed prefix. The
                     # C2A ring holds every row of this Verify, including the
@@ -339,14 +343,21 @@ class PackedSession:
             result[handle] = logits.clone()
         return result
 
-    def _read_logits(self, rank, row, count, *, index=1):
+    def _read_logits(self, rank, row, count, *, index=1, out=None):
         g = self.graphs
         scratch = g.host_io.get("logits")
-        reuse = scratch is not None and count <= len(scratch)
-        logits = scratch[:count] if reuse else torch.empty((count, C.FLASH.vocab_size), dtype=torch.float32)
+        shape = (count, C.FLASH.vocab_size)
+        reuse = out is None and scratch is not None and count <= len(scratch)
+        if out is None:
+            logits = scratch[:count] if reuse else torch.empty(shape, dtype=torch.float32)
+        else:
+            if (out.shape != shape or out.dtype != torch.float32 or out.device.type != "cpu"
+                    or not out.is_contiguous()):
+                raise ValueError("Teacher logits need a contiguous FP32 host buffer")
+            logits = out
         source = g.ranks[index][rank]["logits"]
         g.runtime.copy_from(logits.data_ptr(), source.data_ptr, logits.nbytes,
-                            src_offset=row * logits[0].nbytes, worker_id=rank)
+                            src_offset=row * logits.shape[1] * logits.element_size(), worker_id=rank)
         # A teacher chunk can outlive this dispatch and the next scratch write.
         return logits.clone() if reuse else logits
 

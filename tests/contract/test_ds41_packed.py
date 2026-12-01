@@ -181,19 +181,23 @@ def _make_verify_target():
 
 @pytest.mark.parametrize("candidates,accepted", [((44, 45, 46, 47), 0), ((11, 12, 16, 17), 2),
                                                   ((11, 12, 13, 14), 4)])
-def test_verify_commits_visible_prefix_without_replay(candidates, accepted):
+@pytest.mark.parametrize("direct", [False, True])
+def test_verify_commits_visible_prefix_without_replay(candidates, accepted, direct):
     session, calls = _make_verify_target()
     first = session.admit("first", 0, 127)
     other = session.admit("other", 0, 127)
     session.advance_batch("prefill", [(first, [1] * 127)])
     session.advance_batch("prefill", [(other, [2] * 127)])
     copies = []
-    def read_teacher(rank, first_row, count):
+    def read_teacher(rank, first_row, count, *, out=None):
         copies.append((rank, first_row, count))
-        return torch.arange(first_row, first_row + count).unsqueeze(1)
+        value = torch.arange(first_row, first_row + count).unsqueeze(1)
+        return value if out is None else out.copy_(value)
 
     session._read_logits = read_teacher
-    teacher = {first: None, other: 1}
+    first_buffer = torch.empty(5, 1)
+    other_buffer = torch.empty(1, 1)
+    teacher = {first: first_buffer, other: other_buffer} if direct else {first: None, other: 1}
     replies = session.verify_batch([(first, 10, candidates), (other, 30, (31,))], teacher=teacher)
     assert replies[first].tokens == (*candidates[:accepted], 11 + accepted)
     assert replies[other].tokens == (31, 32)
@@ -204,6 +208,9 @@ def test_verify_commits_visible_prefix_without_replay(candidates, accepted):
     assert copies == [(0, 0, accepted + 1), (0, 5, 1)]
     assert teacher[other][:, 0].tolist() == [5]
     assert teacher[first][:, 0].tolist() == list(range(accepted + 1))
+    if direct:
+        assert teacher[first].data_ptr() == first_buffer.data_ptr()
+        assert teacher[other].data_ptr() == other_buffer.data_ptr()
     # A still-owned second page can have no committed rows yet. The next
     # Verify then starts at the correction token and overwrites rejected data.
     assert session._lookup(first).pages == [0, 1]

@@ -67,15 +67,29 @@ class PackedTeacherRows:
 
     student: object
     chunks: list = field(default_factory=list)
+    buffer: object = field(default=None, kw_only=True)
 
     @property
     def remaining(self):
         return self.student.rows - sum(len(rows) for rows in self.chunks)
 
+    def destination(self, maximum=None):
+        remaining = self.remaining
+        count = remaining if maximum is None else min(maximum, remaining)
+        if self.buffer is None:
+            return count
+        offset = self.student.rows - remaining
+        return self.buffer[offset:offset + count]
+
     def append(self, position, values):
         remaining = self.remaining
         if position != self.student.position + self.student.rows - remaining or not 1 <= len(values) <= remaining:
             raise ValueError("Packed teacher rows must extend the captured draft's committed prefix")
+        if self.buffer is not None:
+            destination = self.destination(len(values))
+            if destination.data_ptr() != values.data_ptr():
+                destination.copy_(values)
+            values = destination
         self.chunks.append(values)
 
     def logits(self, *, finished=False):
@@ -83,6 +97,8 @@ class PackedTeacherRows:
 
         if not self.chunks or self.remaining and not finished:
             return None
+        if self.buffer is not None:
+            return self.buffer[:self.student.rows - self.remaining]
         if len(self.chunks) == 1:
             return self.chunks[0]
         return torch.cat(self.chunks, dim=0)
