@@ -21,6 +21,7 @@ def make_sparse_attention(*, head_major_swa=False, block_size=BLOCK, gathered_se
     import pypto.language as pl
 
     gathered_stride = 0 if shared_prefix else TOPK
+    compact = shared_prefix and block_size == 4
 
     @pl.jit
     def attend(
@@ -48,10 +49,20 @@ def make_sparse_attention(*, head_major_swa=False, block_size=BLOCK, gathered_se
             local_values = local_output
             local_logsumexp = local_lse
 
-        # Each query has its own Top-K. Heads within that query reuse the same KV tile.
-        with pl.spmd(block_size * PARTS, name_hint="orthrus_v41_compressed"):
+        # Part-major dispatch skips empty segments in the four-row shared bank.
+        # Wider blocks keep token-major dispatch for a full prefix.
+        if compact:
+            prefix = pl.cast(pl.read(lengths, [0]), pl.INDEX)
+            scheduled_parts = pl.max(1, (prefix + TILE - 1) // TILE)
+        else:
+            scheduled_parts = PARTS
+        with pl.spmd(block_size * scheduled_parts, name_hint="orthrus_v41_compressed"):
             task = pl.tile.get_block_idx()
-            token, offset = task // PARTS, task % PARTS * TILE
+            if compact:
+                token, part = task % block_size, task // block_size
+            else:
+                token, part = task // PARTS, task % PARTS
+            offset = part * TILE
             count = pl.cast(pl.read(lengths, [token]), pl.INDEX)
             if offset < count:
                 kv = pl.create_l1([TILE, HEAD_DIM], pl.BF16)
@@ -72,7 +83,7 @@ def make_sparse_attention(*, head_major_swa=False, block_size=BLOCK, gathered_se
                 probability = pl.row_expand_div(numerator, denom)
                 high = pl.cast(probability, pl.BF16, mode="rint")
                 low = pl.cast(pl.sub(probability, pl.cast(high, pl.FP32)), pl.BF16, mode="rint")
-                dst = task * HEAD_TILE
+                dst = (token * PARTS + part) * HEAD_TILE
                 value = pl.matmul(high, kv, out_dtype=pl.FP32)
                 segment_output[dst:dst + HEAD_TILE, 0:HEAD_DIM] = pl.matmul_acc(value, low, kv)
                 segment_lse[dst:dst + HEAD_TILE, 0:1] = pl.add(ref, pl.log(denom))

@@ -358,7 +358,9 @@ class PackedSession:
             sampled = self._sampled_output[:len(entries)]
             source = g.ranks[index][rank]["sampled_ids"]
             g.runtime.copy_from(sampled.data_ptr(), source.data_ptr, sampled.nbytes, worker_id=rank)
-            if not bool((sampled[:, C.SAMPLED_FINITE_COLUMN] == 1).all()):
+            # Decode the registered host readback once, including its finite flags.
+            rows = sampled[:, :C.SAMPLED_FINITE_COLUMN + 1].tolist()
+            if any(row[C.SAMPLED_FINITE_COLUMN] != 1 for row in rows):
                 raise FloatingPointError("Nonfinite target logits")
             if self.audit_logits:
                 logits = self._read_logits(rank, 0, len(entries), index=index)
@@ -366,8 +368,8 @@ class PackedSession:
                     raise FloatingPointError("Nonfinite target logits")
                 if not torch.equal(logits.argmax(dim=1), sampled[:, 0]):
                     raise RuntimeError("Target verification sampler differs from the vocabulary argmax")
-            for (handle, _, _), token in zip(entries, sampled[:, 0].tolist(), strict=True):
-                result.setdefault(handle, []).append(token)
+            for (handle, _, _), row in zip(entries, rows, strict=True):
+                result.setdefault(handle, []).append(row[0])
         return result
 
     def _upload_prefill_group(self, owner, values, workers):

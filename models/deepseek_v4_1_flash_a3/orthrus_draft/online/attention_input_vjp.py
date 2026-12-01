@@ -38,7 +38,7 @@ def make_packed_attn_input_vjp(block, last_layers, model, dp, tp):
         x = pl.reshape(pl.slice(saved, [block * copies, hidden], [offset * copies, 0]), [block, copies, hidden])
         # Keep the tape's row stride. The shared mHC code reads the leading coefficients.
         c = pl.slice(mixes, [block, 32], [offset, 0])
-        backward(x, c, gamma, normed, direct, streams, premix)
+        backward(x, c, gamma, normed, direct, streams, premix, block)
         return streams, premix
 
     @pl.jit.host

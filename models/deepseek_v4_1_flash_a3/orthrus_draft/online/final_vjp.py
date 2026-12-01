@@ -26,11 +26,13 @@ def make_packed_head_norm_vjp(rows, hidden, copies, epsilon, *, add_residual=Fal
         residual: pl.Tensor,
         grad_streams: pl.Out[pl.Tensor[[rows, copies, hidden], pl.FP32]],
         grad_premix: pl.Out[pl.Tensor[[rows, 16], pl.FP32]],
+        active: pl.Scalar[pl.INT32],
     ):
         collapsed = pl.create_tensor([rows, hidden], dtype=pl.BF16)
         hc_head(streams, premix, collapsed)
-        grad_collapsed = pl.create_tensor([rows, hidden], dtype=pl.FP32)
-        with pl.spmd(rows, name_hint="orthrus_packed_final_rms_vjp"):
+        flat = pl.reshape(streams, [rows * copies, hidden])
+        gradients = pl.reshape(grad_streams, [rows * copies, hidden])
+        with pl.spmd(active, name_hint="orthrus_packed_head_norm_vjp"):
             row = pl.tile.get_block_idx()
             x = pl.reshape(pl.cast(pl.slice(collapsed, [1, hidden], [row, 0]), pl.FP32), [8, hidden // 8])
             weight = pl.reshape(pl.cast(gamma, pl.FP32), [8, hidden // 8])
@@ -44,14 +46,8 @@ def make_packed_head_norm_vjp(rows, hidden, copies, epsilon, *, add_residual=Fal
             dot = pl.row_sum(pl.transpose(dot_strips, 0, 1))
             correction = pl.mul(pl.mul(pl.mul(inv, inv), inv), pl.mul(dot, 1. / hidden))
             value = pl.sub(pl.row_expand_mul(scaled, inv), pl.row_expand_mul(x, correction))
-            grad_collapsed[row:row + 1, :] = pl.reshape(value, [1, hidden])
-        flat = pl.reshape(streams, [rows * copies, hidden])
-        gradients = pl.reshape(grad_streams, [rows * copies, hidden])
-        with pl.spmd(rows, name_hint="orthrus_packed_final_hc_vjp"):
-            row = pl.tile.get_block_idx()
-            incoming = pl.slice(grad_collapsed, [1, hidden], [row, 0])
+            incoming = pl.reshape(value, [1, hidden])
             coefficients = pl.tile.full([1, 16], dtype=pl.FP32, value=0.)
-            ones = pl.full([8, 8], dtype=pl.FP32, value=1.)
             for stream in pl.range(copies):
                 index = row * copies + stream
                 activation = pl.slice(flat, [1, hidden], [index, 0])
@@ -73,24 +69,27 @@ def make_packed_final_vjp(rows, hidden, copies, dp, tp, epsilon, *, output_rows=
     import pypto.language as pl
 
     output_rows = rows if output_rows is None else output_rows
-    reverse = make_packed_head_norm_vjp(rows, hidden, copies, epsilon)
+    activation_rows = min(rows, output_rows)
+    reverse = make_packed_head_norm_vjp(activation_rows, hidden, copies, epsilon)
 
     @pl.jit(auto_scope=False)
     def rank_vjp(
-        streams: pl.Tensor[[rows, copies, hidden], pl.FP32],
-        premix: pl.Tensor[[rows, copies], pl.FP32],
+        streams: pl.Tensor[[activation_rows, copies, hidden], pl.FP32],
+        premix: pl.Tensor[[activation_rows, copies], pl.FP32],
         gamma: pl.Tensor[[hidden], pl.BF16],
         grad_normed: pl.Tensor[[rows, hidden], pl.FP32],
         grad_streams: pl.Out[pl.Tensor[[output_rows, copies, hidden], pl.FP32]],
         grad_premix: pl.Out[pl.Tensor[[output_rows, 16], pl.FP32]],
+        active: pl.Scalar[pl.INT32],
     ):
-        dx = pl.slice(grad_streams, [rows, copies, hidden], [0, 0, 0])
-        dc = pl.slice(grad_premix, [rows, 16], [0, 0])
-        reverse(streams, premix, gamma, grad_normed, grad_normed, dx, dc)
-        if output_rows > rows:
-            flat = pl.reshape(grad_streams, [output_rows * copies, hidden])
-            for extra in pl.spmd(output_rows - rows, name_hint="orthrus_pad_terminal_vjp"):
-                token = rows + extra
+        dx = pl.slice(grad_streams, [activation_rows, copies, hidden], [0, 0, 0])
+        dc = pl.slice(grad_premix, [activation_rows, 16], [0, 0])
+        incoming = pl.slice(grad_normed, [activation_rows, hidden], [0, 0])
+        reverse(streams, premix, gamma, incoming, incoming, dx, dc, active)
+        flat = pl.reshape(grad_streams, [output_rows * copies, hidden])
+        if active < output_rows:
+            for extra in pl.spmd(output_rows - active, name_hint="orthrus_pad_terminal_vjp"):
+                token = active + extra
                 grad_premix[token:token + 1, :] = pl.full([1, 16], dtype=pl.FP32, value=0.)
                 for stream in pl.range(copies):
                     row = token * copies + stream
@@ -99,17 +98,18 @@ def make_packed_final_vjp(rows, hidden, copies, dp, tp, epsilon, *, output_rows=
 
     @pl.jit.host
     def dispatch(
-        streams: pl.Tensor[[dp, rows, copies, hidden], pl.FP32],
-        premix: pl.Tensor[[dp, rows, copies], pl.FP32],
+        streams: pl.Tensor[[dp, activation_rows, copies, hidden], pl.FP32],
+        premix: pl.Tensor[[dp, activation_rows, copies], pl.FP32],
         gamma: pl.Tensor[[dp, hidden], pl.BF16],
         grad_normed: pl.Tensor[[dp, rows, hidden], pl.FP32],
         grad_streams: pl.Out[pl.Tensor[[dp, output_rows, copies, hidden], pl.FP32]],
         grad_premix: pl.Out[pl.Tensor[[dp, output_rows, 16], pl.FP32]],
         owner: pl.Scalar[pl.INT32],
+        active: pl.Scalar[pl.INT32],
     ):
         replica = owner // tp
         rank_vjp(streams[replica], premix[replica], gamma[replica], grad_normed[replica],
-                 grad_streams[replica], grad_premix[replica], device=owner)
+                 grad_streams[replica], grad_premix[replica], active, device=owner)
 
     return dispatch
 
@@ -133,7 +133,8 @@ class PackedFinalVJP:
         self.runtime, self.config, self.graph = proposer.runtime, proposer.config, graph
         self.lm_head = lm_head
         self.owners = lm_head.loss.owners
-        self.rows = lm_head.loss.rows
+        output_rows = lm_head.loss.rows if output_rows is None else output_rows
+        self.rows = min(lm_head.loss.rows, output_rows)
         self.tensor, self.stacked = DeviceTensor, StackedDeviceTensor
         self.streams = [self._leading_rows(proposer.ranks[rank]["x_hc"]) for rank in self.owners]
         self.premix = [self._leading_rows(proposer.ranks[rank]["pre_mix"]) for rank in self.owners]
@@ -144,7 +145,6 @@ class PackedFinalVJP:
             return self._stack([self.runtime.alloc_tensor(shape, torch.float32, worker_id=rank)
                                 for rank in self.owners])
 
-        output_rows = self.rows if output_rows is None else output_rows
         self.grad_streams = allocate((output_rows, *self.streams[0].shape[1:]))
         self.grad_premix = allocate((output_rows, 16))
 
@@ -157,7 +157,8 @@ class PackedFinalVJP:
 
     def __call__(self, student, head_gradient):
         owner = student.owner
-        if student.final_state is None or head_gradient.owner != owner or head_gradient.rows > student.rows:
+        if (student.final_state is None or head_gradient.owner != owner
+                or not 0 < head_gradient.rows <= min(self.rows, student.rows)):
             raise ValueError("Packed final VJP requires captured activations and their LM head gradient")
         replica = self.owners.index(owner)
         if head_gradient.gradient is not self.lm_head.output.shards[owner]:
@@ -167,6 +168,7 @@ class PackedFinalVJP:
         premix[replica] = self._leading_rows(student.final_state.premix)
         start = perf_counter()
         self.runtime.run(self.graph, self._stack(streams), self._stack(premix), self.gamma,
-                         self.grad_normed, self.grad_streams, self.grad_premix, owner, config=self.config)
+                         self.grad_normed, self.grad_streams, self.grad_premix, owner,
+                         head_gradient.rows, config=self.config)
         return PackedFinalGradient(owner, head_gradient.rows, self.grad_streams.shards[replica],
                                    self.grad_premix.shards[replica], perf_counter() - start)
