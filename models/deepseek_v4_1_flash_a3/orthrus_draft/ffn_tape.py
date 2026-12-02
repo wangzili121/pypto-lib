@@ -40,7 +40,6 @@ def make_packed_ffn_capture(block, last_layers, tp, hidden, copies, topk):
         pre: pl.Tensor[[block, copies], pl.FP32],
         post: pl.Tensor[[block, copies], pl.FP32],
         combination: pl.Tensor[[block, copies, copies], pl.FP32],
-        collapsed: pl.Tensor[[block, hidden], pl.BF16],
         combined: pl.Tensor[[block, hidden], pl.BF16],
         normed: pl.Tensor,
         route_ids: pl.Tensor,
@@ -68,7 +67,6 @@ def make_packed_ffn_capture(block, last_layers, tp, hidden, copies, topk):
                 pl.tile.write(coeff, [0, 2 * copies + index], pl.read(mix_flat, [row, index]))
             pl.store(coeff, [slot * block + row, 0], saved_mixes)
             first = slot * (2 * block + local) + row
-            saved_vectors[first:first + 1, :] = pl.slice(collapsed, [1, hidden], [row, 0])
             saved_vectors[first + block:first + block + 1, :] = pl.slice(combined, [1, hidden], [row, 0])
         with pl.spmd(local, name_hint="orthrus_save_ffn_routes"):
             row = pl.tile.get_block_idx()

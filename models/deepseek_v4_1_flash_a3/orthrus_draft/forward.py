@@ -28,6 +28,7 @@ def make_packed_draft_graph(pages, c1a_bucket, c2a_bucket, block, *, last_layers
     import pypto.language as pl
     import pypto.language.distributed as pld
     from .. import decode_fwd as native
+    from ..hc import hc_head
     from ..moe import RECV_TILE
 
     if block not in (4, 8, 16, 32):
@@ -56,6 +57,7 @@ def make_packed_draft_graph(pages, c1a_bucket, c2a_bucket, block, *, last_layers
     tape_mixes = tape_shapes["ffn_tape_mixes"][0]
     tape_vectors = tape_shapes["ffn_tape_vectors"][0]
     tape_routes = tape_shapes["ffn_tape_route_ids"][0]
+    layer_tape_rows = 2 * block + block // tp
     attention_shapes = packed_attention_tape_shapes(block, last_layers, hidden, mix)
     attention_residual = attention_shapes["attention_tape_residual"][0]
     attention_mixes = attention_shapes["attention_tape_mixes"][0]
@@ -346,7 +348,7 @@ def make_packed_draft_graph(pages, c1a_bucket, c2a_bucket, block, *, last_layers
         sampled_ids: pl.Out[pl.Tensor[[head_rows, sampled_pad], pl.INT32]],
         ffn_tape_residual: pl.Out[pl.Tensor[tape_residual, pl.FP32]],
         ffn_tape_mixes: pl.Out[pl.Tensor[tape_mixes, pl.FP32]],
-        ffn_tape_vectors: pl.Out[pl.Tensor[tape_vectors, pl.BF16]],
+        ffn_tape_vectors: pl.InOut[pl.Tensor[tape_vectors, pl.BF16]],
         ffn_tape_route_ids: pl.Out[pl.Tensor[tape_routes, pl.INT32]],
         ffn_tape_route_weights: pl.Out[pl.Tensor[tape_routes, pl.FP32]],
         attention_tape_residual: pl.Out[pl.Tensor[attention_residual, pl.FP32]],
@@ -416,6 +418,13 @@ def make_packed_draft_graph(pages, c1a_bucket, c2a_bucket, block, *, last_layers
                 )
                 if count == 0:
                     h_attention, pre_attention = live_x, live_mix
+                if last_layers > 0:
+                    if count != 0 and group == ffn_capture_owner and layer >= first_saved_layer:
+                        # MoE and backward consume the same resident BF16 rows.
+                        start = (layer - first_saved_layer) * layer_tape_rows
+                        captured_input = pl.slice(ffn_tape_vectors, [block, hidden], [start, 0])
+                        hc_head(h_attention, pre_attention, captured_input)
+                        ffn_input = captured_input
 
                 expert_base = layer * experts
                 ffn_owned = pl.create_tensor([block, hidden], dtype=pl.BF16)
@@ -453,7 +462,7 @@ def make_packed_draft_graph(pages, c1a_bucket, c2a_bucket, block, *, last_layers
                         mixed, live_x, group, lane, count, layer + 1, prefill=False)
                 if last_layers > 0:
                     if group == ffn_capture_owner and layer >= first_saved_layer:
-                        save_ffn(h_attention, pre_attention, ffn_post, ffn_residual, ffn_input, mixed,
+                        save_ffn(h_attention, pre_attention, ffn_post, ffn_residual, mixed,
                                  local_normed, local_indices, local_weights, ffn_tape_residual, ffn_tape_mixes,
                                  ffn_tape_vectors, ffn_tape_route_ids, ffn_tape_route_weights, layer - first_saved_layer)
         clear(live_x, arrived, data_arrived, combine_arrived, anchor_indices=(0, 0, 0))
@@ -534,7 +543,7 @@ def make_packed_draft_graph(pages, c1a_bucket, c2a_bucket, block, *, last_layers
         sampled_ids: pl.Out[pl.Tensor[[ep, head_rows, sampled_pad], pl.INT32]],
         ffn_tape_residual: pl.Out[pl.Tensor[[ep, *tape_residual], pl.FP32]],
         ffn_tape_mixes: pl.Out[pl.Tensor[[ep, *tape_mixes], pl.FP32]],
-        ffn_tape_vectors: pl.Out[pl.Tensor[[ep, *tape_vectors], pl.BF16]],
+        ffn_tape_vectors: pl.InOut[pl.Tensor[[ep, *tape_vectors], pl.BF16]],
         ffn_tape_route_ids: pl.Out[pl.Tensor[[ep, *tape_routes], pl.INT32]],
         ffn_tape_route_weights: pl.Out[pl.Tensor[[ep, *tape_routes], pl.FP32]],
         attention_tape_residual: pl.Out[pl.Tensor[[ep, *attention_residual], pl.FP32]],
