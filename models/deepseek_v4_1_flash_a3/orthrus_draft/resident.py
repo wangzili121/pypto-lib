@@ -128,6 +128,14 @@ class FinalState:
     premix: object
 
 
+@dataclass(frozen=True)
+class _CaptureBinding:
+    arguments: tuple
+    logits: object
+    final_state: FinalState
+    tape: dict
+
+
 class ResidentDraft:
     """Propose one pending block per DP from the target's committed pages."""
 
@@ -152,7 +160,7 @@ class ResidentDraft:
         model, block = C.FLASH, geometry.block
         self.ranks = []
         self.capture_inputs = capture_inputs
-        self.capture_banks = {}
+        capture_banks = {}
         head_banks, manifest, self.resident_head_bytes = bind_head(g.runtime, head, C.EP_SIZE, C.TP_SIZE, artifact)
         self.mask_token_id = manifest["mask_token_id"]
         self._prepare_staging_constants()
@@ -188,25 +196,41 @@ class ResidentDraft:
                 capture["logits"] = g.runtime.alloc_tensor(
                     (C.MAX_LOGIT_ROWS, model.vocab_size), torch.float32, worker_id=rank,
                 )
-                self.capture_banks[rank] = capture
+                capture_banks[rank] = capture
 
         self.arguments = []
-        self.capture_parameters = {}
-        self.capture_owner_index = None
+        capture_parameters = {}
+        capture_owner_index = None
+        capture_fields = next(iter(capture_banks.values()), {})
+        ranks = tuple(range(C.EP_SIZE))
         for parameter in program._get_metadata()[0]:
             name = parameter.name.removesuffix("__ssa_v0")
             if name == "ffn_capture_owner":
                 value = -1
-                self.capture_owner_index = len(self.arguments)
+                capture_owner_index = len(self.arguments)
             elif name == "moe_num_tokens":
                 value = self.counts
             elif name == "execute_layers":
                 continue
             else:
-                value = resident_graph_argument([rank[name] for rank in self.ranks], tuple(range(C.EP_SIZE)), parameter)
-                if self.capture_banks and name in next(iter(self.capture_banks.values())):
-                    self.capture_parameters[name] = (len(self.arguments), parameter)
+                value = resident_graph_argument([rank[name] for rank in self.ranks], ranks, parameter)
+                if name in capture_fields:
+                    capture_parameters[name] = (len(self.arguments), parameter)
             self.arguments.append(value)
+        # Each capture owner has a fixed bank for the life of this worker.
+        self._capture_bindings = {}
+        for owner, bank in capture_banks.items():
+            arguments = self.arguments.copy()
+            arguments[capture_owner_index] = owner
+            for name, (index, parameter) in capture_parameters.items():
+                shards = [bank[name] if rank == owner else self.ranks[rank][name] for rank in ranks]
+                arguments[index] = resident_graph_argument(shards, ranks, parameter)
+            tape = {rank: {name: tensor for name, tensor in self.ranks[rank].items()
+                           if name.startswith(("attention_tape_", "ffn_tape_"))}
+                    for rank in range(owner, owner + self.tp)}
+            self._capture_bindings[owner] = _CaptureBinding(
+                tuple(arguments), bank["logits"], FinalState(bank["x_hc"], bank["pre_mix"]), tape,
+            )
         g.runtime.run(program, *self.arguments, 0, config=g.config)
 
     def _prepare_staging_constants(self):
@@ -318,21 +342,14 @@ class ResidentDraft:
         self.previous_owners = owners
 
         arguments = self.arguments
+        student = None
         if capture is not None:
             record = groups[capture_owner][0]
-            output = self.capture_banks[capture_owner]
-            arguments = list(self.arguments)
-            arguments[self.capture_owner_index] = capture_owner
-            for name, (idx, parameter) in self.capture_parameters.items():
-                shards = [output[name] if rank == capture_owner else values[name]
-                          for rank, values in enumerate(self.ranks)]
-                arguments[idx] = resident_graph_argument(shards, tuple(range(C.EP_SIZE)), parameter)
-            tapes = {rank: {name: tensor for name, tensor in self.ranks[rank].items()
-                            if name.startswith(("attention_tape_", "ffn_tape_"))}
-                     for rank in range(capture_owner, capture_owner + C.TP_SIZE)}
-            self.student = StudentCapture(
-                capture_owner, record.committed, capture_rows, output["logits"],
-                FinalState(output["x_hc"], output["pre_mix"]), tapes, tuple(record.pages),
+            binding = self._capture_bindings[capture_owner]
+            arguments = binding.arguments
+            student = StudentCapture(
+                capture_owner, record.committed, capture_rows, binding.logits,
+                binding.final_state, binding.tape, tuple(record.pages),
             )
         submitted = perf_counter()
         g.runtime.run(self.program, *arguments, 1, config=g.config)
@@ -346,6 +363,8 @@ class ResidentDraft:
             if not bool((sampled[:, C.SAMPLED_FINITE_COLUMN] == 1).all()):
                 raise FloatingPointError("Nonfinite Orthrus draft logits")
             proposals[record.handle] = sampled[:candidates, 0].tolist()
+        if student is not None:
+            self.student = student
         self.last_propose_seconds = dict(
             draft_stage=stage_seconds, draft_upload_and_bind=submitted - start - stage_seconds,
             draft_graph=completed - submitted, draft_readback=perf_counter() - completed,

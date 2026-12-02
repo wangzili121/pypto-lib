@@ -315,6 +315,56 @@ def test_draft_capture_uploads_the_owner_image_only_to_the_capture_bank():
         assert not torch.equal(capture, inputs.images[2])
 
 
+def test_draft_capture_is_exposed_after_finite_sampled_rows():
+    from models.deepseek_v4_1_flash_a3.orthrus_draft.resident import FinalState, ResidentDraft, _CaptureBinding
+
+    target, _ = _make_verify_target()
+    handle = target.admit("capture", 2, 2)
+    record = target._lookup(handle)
+    record.committed = 7
+    record.pages = [0]
+    owner = handle.dp * c.TP_SIZE
+    draft = ResidentDraft.__new__(ResidentDraft)
+    draft.geometry = SimpleNamespace(block=16, context=128)
+    draft.last_layers = 1
+    draft.program = object()
+    draft.arguments = (object(), -1)
+    draft.student = None
+    draft.previous_owners = set()
+    draft.counts = torch.zeros(c.EP_SIZE, dtype=torch.int32)
+    sampled = torch.zeros((c.MAX_LOGIT_ROWS, c.SAMPLED_IDS_PAD), dtype=torch.int32)
+    sampled[:7, 0] = torch.arange(7)
+    draft.sampled = torch.empty_like(sampled)
+    draft.ranks = [{"sampled_ids": SimpleNamespace(data_ptr=sampled.data_ptr())} for _ in range(c.EP_SIZE)]
+    binding = _CaptureBinding((object(), owner), object(), FinalState(object(), object()), {owner: {}})
+    draft._capture_bindings = {owner: binding}
+    draft._stage = lambda *_: None
+    draft._upload_ranks = lambda *_, **__: None
+    dispatches = []
+
+    def run(program, *args, config):
+        assert program is draft.program and args[-1] == 1
+        dispatches.append(args[:-1])
+
+    draft.graphs = SimpleNamespace(
+        runtime=SimpleNamespace(run=run, copy_from=lambda dst, src, n, **_: ctypes.memmove(dst, src, n)),
+        config=None,
+    )
+    with pytest.raises(FloatingPointError, match="Nonfinite Orthrus draft logits"):
+        draft.propose(target, handle, 1, 3, capture_rows=7)
+    assert draft.student is None
+
+    sampled[:7, c.SAMPLED_FINITE_COLUMN] = 1
+    assert draft.propose(target, handle, 1, 3, capture_rows=7) == [0, 1, 2]
+    capture = draft.student
+    assert capture.position == 7 and capture.pages == (0,) and capture.rows == 7
+    assert capture.logits is binding.logits and capture.final_state is binding.final_state
+    assert capture.ffn_tape is binding.tape
+    draft.propose(target, handle, 2, 3)
+    assert draft.student is capture
+    assert dispatches == [binding.arguments, binding.arguments, draft.arguments]
+
+
 @pytest.mark.parametrize("tp", (1, 4))
 def test_online_adam_batches_diagnostics_before_publishing(monkeypatch, tp):
     import pypto.runtime
@@ -335,6 +385,7 @@ def test_online_adam_batches_diagnostics_before_publishing(monkeypatch, tp):
 
     copies, operations = [], []
     invalid = False
+    zero = True
     parameter_index = 0
 
     def run(program, *args, config):
@@ -344,7 +395,8 @@ def test_online_adam_batches_diagnostics_before_publishing(monkeypatch, tp):
             sums, flags = args[2:4]
             parameter_index += 1
             for lane, (subtotal, finite) in enumerate(zip(sums.shards, flags.shards, strict=True)):
-                norm = torch.tensor([[2.0 ** (-parameter_index - lane)] + [0.] * 7], dtype=torch.float32)
+                total = 0. if zero else 2.0 ** (-parameter_index - lane)
+                norm = torch.tensor([[total] + [0.] * 7], dtype=torch.float32)
                 valid = torch.ones_like(norm)
                 if invalid and parameter_index == 3:
                     valid[0, 0] = 0
@@ -372,6 +424,15 @@ def test_online_adam_batches_diagnostics_before_publishing(monkeypatch, tp):
         for layer in (1, 0):
             consume(SimpleNamespace(layer=layer, owner=0, parameter_gradients=gradients))
         return SimpleNamespace(rows=7, value=0.1)
+
+    skipped = optimizer.update(differentiate, rate=0.001)
+    assert not skipped.applied and skipped.version == 0 and skipped.gradient_norm == 0.
+    assert copies == list(range(tp))
+    assert operations[operations.index("read") + 1:] == []
+    operations.clear()
+    copies.clear()
+    parameter_index = 0
+    zero = False
 
     first = optimizer.update(differentiate, rate=0.001)
     terms = [2.0 ** (-index - lane) for index, p in enumerate(items * 2, 1)

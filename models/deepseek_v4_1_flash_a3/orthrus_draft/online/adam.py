@@ -405,8 +405,10 @@ class PackedAdam:
         step = self.version + 1
         if agree is not None:
             finite = agree(step, finite, norm, clip)
-        if not finite:
-            return PackedUpdate(self.version, False, loss.rows, loss.value, None, 0.,
+        # With fresh zero moments a zero gradient cannot change the master
+        # weights. Keep the first step and publication for a real signal.
+        if not finite or (self.version == 0 and norm == 0.):
+            return PackedUpdate(self.version, False, loss.rows, loss.value, norm if finite else None, 0.,
                                 reverse_seconds, stage_seconds, 0., 0.)
 
         jobs = [(self.programs[item.program_key], self.params[layer, item.name])

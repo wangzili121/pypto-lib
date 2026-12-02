@@ -100,6 +100,7 @@ def make_tv(rows, vocabulary, *, inline=False, focus_weight=1, position_weighted
 
     load = _make_loss_tile(T, input_fp32)
     focus_reciprocal = 1.0 / focus_weight
+
     kernel = pl.jit.inline if inline else pl.jit
     @kernel
     def tv(student: pl.Tensor, teacher: pl.Tensor, position_weights: pl.Tensor,
@@ -124,64 +125,70 @@ def make_tv(rows, vocabulary, *, inline=False, focus_weight=1, position_weighted
                 tr = pl.row_expand_add(zeros, pl.row_max(teacher_max))
                 sm = pl.row_max(pl.transpose(sr, 0, 1))
                 tm = pl.row_max(pl.transpose(tr, 0, 1))
-                sz = pl.full([8, 8], dtype=pl.FP32, value=0.)
-                tz = pl.full([8, 8], dtype=pl.FP32, value=0.)
+                sz = pl.full([8, T // 8], dtype=pl.FP32, value=0.)
+                tz = pl.full([8, T // 8], dtype=pl.FP32, value=0.)
                 for tile in pl.range(vocabulary // T):
                     s = load(student, row, tile * T)
                     t = load(teacher, row, tile * T)
-                    se = pl.exp(pl.row_expand_sub(s, sm))
-                    te = pl.exp(pl.row_expand_sub(t, tm))
-                    sr = pl.row_expand_mul(pl.full([8, 8], dtype=pl.FP32, value=1.), pl.row_sum(se))
-                    tr = pl.row_expand_mul(pl.full([8, 8], dtype=pl.FP32, value=1.), pl.row_sum(te))
-                    sx = pl.row_expand_mul(pl.full([8, 8], dtype=pl.FP32, value=1.), pl.row_sum(pl.transpose(sr, 0, 1)))
-                    tx = pl.row_expand_mul(pl.full([8, 8], dtype=pl.FP32, value=1.), pl.row_sum(pl.transpose(tr, 0, 1)))
-                    sz = pl.add(sz, sx)
-                    tz = pl.add(tz, tx)
-                student_sum = pl.mul(pl.row_sum(sz), .125)
-                teacher_sum = pl.mul(pl.row_sum(tz), .125)
-                dot = pl.full([8, 8], dtype=pl.FP32, value=0.)
-                loss = pl.full([8, 8], dtype=pl.FP32, value=0.)
+                    sz = pl.add(sz, pl.exp(pl.row_expand_sub(s, sm)))
+                    tz = pl.add(tz, pl.exp(pl.row_expand_sub(t, tm)))
+                ones = pl.full([8, 8], dtype=pl.FP32, value=1.)
+                student_sum = pl.row_sum(pl.transpose(pl.row_expand_mul(ones, pl.row_sum(sz)), 0, 1))
+                teacher_sum = pl.row_sum(pl.transpose(pl.row_expand_mul(ones, pl.row_sum(tz)), 0, 1))
+                positive = pl.full([8, T // 8], dtype=pl.FP32, value=0.)
+                negative = pl.full([8, T // 8], dtype=pl.FP32, value=0.)
+                equal = pl.full([8, T // 8], dtype=pl.FP32, value=0.)
+                accumulated_loss = pl.full([8, T // 8], dtype=pl.FP32, value=0.)
                 for tile in pl.range(vocabulary // T):
                     s = load(student, row, tile * T)
                     t = load(teacher, row, tile * T)
                     p = pl.row_expand_div(pl.exp(pl.row_expand_sub(s, sm)), student_sum)
                     q = pl.row_expand_div(pl.exp(pl.row_expand_sub(t, tm)), teacher_sum)
                     diff = pl.sub(p, q)
-                    sign = pl.mul(pl.sub(pl.cmp(diff, 0., cmp_type=4), pl.cmp(diff, 0., cmp_type=2)), .5)
+                    greater = pl.cmp(diff, 0., cmp_type=4)
+                    less = pl.cmp(diff, 0., cmp_type=2)
+                    tie = pl.sub(pl.sub(pl.full([8, T // 8], dtype=pl.FP32, value=1.), greater), less)
+                    positive = pl.add(positive, pl.mul(p, greater))
+                    negative = pl.add(negative, pl.mul(p, less))
+                    equal = pl.add(equal, pl.mul(p, tie))
                     if log_overlap:
-                        # Split the gradient evenly at a tie, matching torch.minimum.
-                        sign = pl.sub(sign, .5)
-                    weighted = pl.mul(p, sign)
-                    if log_overlap:
-                        absolute = pl.minimum(p, q)
+                        term = pl.minimum(p, q)
                     else:
-                        absolute = pl.mul(pl.abs(diff), .5)
-                    sr = pl.row_expand_mul(pl.full([8, 8], dtype=pl.FP32, value=1.), pl.row_sum(weighted))
-                    tr = pl.row_expand_mul(pl.full([8, 8], dtype=pl.FP32, value=1.), pl.row_sum(absolute))
-                    sx = pl.row_expand_mul(pl.full([8, 8], dtype=pl.FP32, value=1.), pl.row_sum(pl.transpose(sr, 0, 1)))
-                    tx = pl.row_expand_mul(pl.full([8, 8], dtype=pl.FP32, value=1.), pl.row_sum(pl.transpose(tr, 0, 1)))
-                    dot = pl.add(dot, sx)
-                    loss = pl.add(loss, tx)
-                inverse_overlap = pl.full([8, 8], dtype=pl.FP32, value=1.)
+                        term = pl.mul(pl.abs(diff), .5)
+                    accumulated_loss = pl.add(accumulated_loss, term)
+                loss = pl.row_sum(pl.transpose(pl.row_expand_mul(ones, pl.row_sum(accumulated_loss)), 0, 1))
+                half_equal = pl.mul(pl.row_sum(pl.transpose(pl.row_expand_mul(ones, pl.row_sum(equal)), 0, 1)), .5)
+                positive_mass = pl.row_sum(pl.transpose(pl.row_expand_mul(ones, pl.row_sum(positive)), 0, 1))
+                negative_mass = pl.row_sum(pl.transpose(pl.row_expand_mul(ones, pl.row_sum(negative)), 0, 1))
+                # Express the centered sign using opposite masses. Subtracting the
+                # sign mean from a dominant token otherwise loses its tiny gradient.
+                if_greater = pl.add(negative_mass, half_equal)
+                if_less = pl.add(positive_mass, half_equal)
+                if_tie = pl.mul(pl.sub(negative_mass, positive_mass), .5)
                 if log_overlap:
-                    overlap = pl.maximum(loss, 1e-8)
-                    loss_value = pl.mul(pl.log(overlap), -1.)
-                    inverse_overlap = pl.div(pl.cmp(loss, 1e-8, cmp_type=5), overlap)
+                    overlap_loss = pl.row_expand_mul(ones, loss)
+                    overlap = pl.maximum(overlap_loss, 1e-8)
+                    loss_row = pl.slice(pl.mul(pl.log(overlap), -1.), [1, 8], [0, 0])
+                    inverse = pl.div(pl.cmp(overlap_loss, 1e-8, cmp_type=5), pl.mul(overlap, denominator))
+                    output_scale = pl.mul(pl.row_sum(inverse), .125)
                 else:
-                    loss_value = loss
-                losses[row:row + 1, 0:8] = pl.div(pl.slice(loss_value, [1, 8], [0, 0]), denominator)
+                    loss_row = pl.reshape(loss, [1, 8])
+                    output_scale = pl.div(pl.row_sum(pl.full([8, 8], dtype=pl.FP32, value=.125)), denominator)
+                losses[row:row + 1, 0:8] = pl.div(loss_row, denominator)
                 for tile in pl.range(vocabulary // T):
                     s = load(student, row, tile * T)
                     t = load(teacher, row, tile * T)
                     p = pl.row_expand_div(pl.exp(pl.row_expand_sub(s, sm)), student_sum)
                     q = pl.row_expand_div(pl.exp(pl.row_expand_sub(t, tm)), teacher_sum)
                     diff = pl.sub(p, q)
-                    sign = pl.mul(pl.sub(pl.cmp(diff, 0., cmp_type=4), pl.cmp(diff, 0., cmp_type=2)), .5)
-                    if log_overlap:
-                        sign = pl.sub(sign, .5)
-                    ds = pl.div(pl.mul(p, pl.row_expand_sub(sign, pl.mul(pl.row_sum(dot), .125))), denominator)
-                    if log_overlap:
-                        ds = pl.row_expand_mul(ds, pl.mul(pl.row_sum(inverse_overlap), .125))
+                    greater = pl.cmp(diff, 0., cmp_type=4)
+                    less = pl.cmp(diff, 0., cmp_type=2)
+                    tie = pl.sub(pl.sub(pl.full([8, T // 8], dtype=pl.FP32, value=1.), greater), less)
+                    left = pl.row_expand_mul(greater, if_greater)
+                    right = pl.row_expand_mul(less, if_less)
+                    middle = pl.row_expand_mul(tie, if_tie)
+                    centered = pl.add(pl.sub(left, right), middle)
+                    ds = pl.row_expand_mul(pl.mul(p, centered), output_scale)
                     gradient[row:row + 1, tile * T:tile * T + T] = pl.cast(pl.reshape(ds, [1, T]), pl.BF16, mode="rint")
             else:
                 losses[row:row + 1, 0:8] = pl.full([1, 8], dtype=pl.FP32, value=0.)
