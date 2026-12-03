@@ -139,7 +139,7 @@ class _CaptureBinding:
 class ResidentDraft:
     """Propose one pending block per DP from the target's committed pages."""
 
-    def __init__(self, graphs, program, geometry, head, artifact, *, inputs, upload_workers, capture_inputs=None):
+    def __init__(self, graphs, program, geometry, head, artifact, *, inputs, counts, upload_workers, capture_inputs=None):
         from .attention_tape import (
             packed_attention_tape_shapes, packed_core_tape_shapes, packed_qkv_tape_shapes, packed_wo_tape_shapes,
         )
@@ -153,7 +153,7 @@ class ResidentDraft:
         self.student = None
         self.last_propose_seconds = {}
         self.inputs, self.upload_workers = inputs, upload_workers
-        self.counts = g.host_io["draft_moe_num_tokens"]
+        self.counts = counts
         self.previous_owners = set()
         # Draft and target consume IDs synchronously before the next dispatch.
         self.sampled = g.host_io["packed_sampled_ids"]
