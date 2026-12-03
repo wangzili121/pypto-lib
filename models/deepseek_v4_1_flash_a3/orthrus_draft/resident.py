@@ -153,7 +153,7 @@ class ResidentDraft:
         self.student = None
         self.last_propose_seconds = {}
         self.inputs, self.upload_workers = inputs, upload_workers
-        self.counts = torch.zeros(C.EP_SIZE, dtype=torch.int32).share_memory_()
+        self.counts = g.host_io["draft_moe_num_tokens"]
         self.previous_owners = set()
         # Draft and target consume IDs synchronously before the next dispatch.
         self.sampled = g.host_io["packed_sampled_ids"]

@@ -294,6 +294,9 @@ def open_resident_graphs(
                    "sampled_ids": torch.empty(8, dtype=torch.int32).share_memory_(),
                    "packed_sampled_ids": torch.empty((C.MAX_LOGIT_ROWS, C.SAMPLED_IDS_PAD),
                                                      dtype=torch.int32).share_memory_()}
+        if extra_program_dirs:
+            # Draft reads this host argument in the chip subprocesses.
+            host_io["draft_moe_num_tokens"] = torch.zeros(C.EP_SIZE, dtype=torch.int32).share_memory_()
         if request_slots > 1:
             # All blocks of a native cache start with the same payload or scale fill.
             for name, initial in initial_cache.items():
