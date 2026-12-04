@@ -50,7 +50,7 @@ class ResidentLearner:
                                                        graphs["attention-input"], model)
                                 if draft.last_layers > 1 else None)
         adam_graphs = {
-            key: tuple(graphs[f"adam/{name}/{phase}"] for phase in ("stage", "apply", "publish"))
+            key: tuple(graphs[f"adam/{name}/{phase}"] for phase in ("stage", "initialize", "apply-publish"))
             for key, name in _adam_entries(model, C.TP_SIZE).items()
         }
         self.optimizer = PackedAdam(draft, model, adam_graphs)

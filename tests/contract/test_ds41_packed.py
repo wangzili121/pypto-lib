@@ -416,7 +416,7 @@ def test_online_adam_batches_diagnostics_before_publishing(monkeypatch, tp):
     banks = [{p.name: allocate((2, *p.shape), torch.float32 if p.fp32 else torch.bfloat16, worker_id=rank) for p in items}
              for rank in range(tp)]
     optimizer = PackedAdam(SimpleNamespace(runtime=runtime, config=None, tp=tp, world=tp, ranks=banks, last_layers=2),
-                           model, {p.program_key: ("stage", "apply", "publish") for p in items})
+                           model, {p.program_key: ("stage", "initialize", "apply-publish") for p in items})
     gradients = {p.name: stack([banks[lane][p.name] for lane in range(1 if p.replicated else tp)], (), ())
                  for p in items}
 
@@ -439,7 +439,7 @@ def test_online_adam_batches_diagnostics_before_publishing(monkeypatch, tp):
              for lane in range(1 if p.replicated else tp)]
     assert first.applied and first.version == 1 and first.gradient_norm == sum(terms) ** .5
     assert copies == list(range(tp))
-    assert operations[operations.index("read") + 1:] == ["apply"] * 14 + ["publish"] * 14
+    assert operations[operations.index("read") + 1:] == ["apply-publish"] * 14
 
     operations.clear()
     copies.clear()

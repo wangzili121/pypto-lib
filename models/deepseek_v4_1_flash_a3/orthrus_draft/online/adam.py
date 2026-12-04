@@ -142,67 +142,64 @@ def make_packed_adam_programs(size, replicated, fp32, *, world, tp):
                 send(gradient[source], values, ready, rank - owner, epoch, device=rank)
 
     @pl.jit
-    def step_rank(
+    def initialize_rank(
         execution: pl.Tensor[[size], execution_dtype], state: pl.InOut[pl.Tensor[[4, size], pl.FP32]],
-        rate: pl.Scalar[pl.FP32], bias1: pl.Scalar[pl.FP32], bias2: pl.Scalar[pl.FP32],
-        clip: pl.Scalar[pl.FP32], initialize: pl.Scalar[pl.INT32],
+    ):
+        master = pl.reshape(state[0], [rows, tile])
+        first = pl.reshape(state[1], [rows, tile])
+        second = pl.reshape(state[2], [rows, tile])
+        weight = pl.reshape(execution, [rows, tile])
+        for index in pl.spmd(rows // packet, name_hint="orthrus_initialize_adam"):
+            row = index * packet
+            for offset in pl.range(packet):
+                at = row + offset
+                starting = pl.slice(weight, [1, tile], [at, 0])
+                if not fp32:
+                    starting = pl.cast(starting, pl.FP32)
+                master[at:at + 1, :] = starting
+                first[at:at + 1, :] = pl.full([1, tile], dtype=pl.FP32, value=0.)
+                second[at:at + 1, :] = pl.full([1, tile], dtype=pl.FP32, value=0.)
+
+    @pl.jit.host
+    def initialize(
+        execution: pl.Tensor[[world, size], execution_dtype],
+        state: pl.InOut[pl.Tensor[[lanes, 4, size], pl.FP32]],
+    ):
+        for rank in pl.range(lanes):
+            initialize_rank(execution[rank], state[rank], device=rank)
+
+    peer_stride = 1 if replicated else tp
+
+    @pl.jit
+    def apply_publish_rank(
+        state: pl.InOut[pl.Tensor[[4, size], pl.FP32]], execution: pl.Out[pl.Tensor[[size], execution_dtype]],
+        window: pld.DistributedTensor[[rows, tile], execution_dtype],
+        signal: pld.DistributedTensor[[1, 1], pl.INT32], rank: pl.Scalar[pl.INT32], epoch: pl.Scalar[pl.INT32],
+        rate: pl.Scalar[pl.FP32], bias1: pl.Scalar[pl.FP32], bias2: pl.Scalar[pl.FP32], clip: pl.Scalar[pl.FP32],
     ):
         master = pl.reshape(state[0], [rows, tile])
         first = pl.reshape(state[1], [rows, tile])
         second = pl.reshape(state[2], [rows, tile])
         gradient = pl.reshape(state[3], [rows, tile])
         weight = pl.reshape(execution, [rows, tile])
-        for index in pl.spmd(rows // packet, name_hint="orthrus_resident_adam"):
-            row = index * packet
-            for offset in pl.range(packet):
-                at = row + offset
-                if initialize != 0:
-                    starting = pl.slice(weight, [1, tile], [at, 0])
-                    if not fp32:
-                        starting = pl.cast(starting, pl.FP32)
-                    master[at:at + 1, :] = starting
-                    first[at:at + 1, :] = pl.full([1, tile], dtype=pl.FP32, value=0.)
-                    second[at:at + 1, :] = pl.full([1, tile], dtype=pl.FP32, value=0.)
-                else:
-                    grad = pl.mul(pl.slice(gradient, [1, tile], [at, 0]), clip)
-                    mean = pl.add(pl.mul(pl.slice(first, [1, tile], [at, 0]), .9), pl.mul(grad, 1. - .9))
-                    square = pl.mul(grad, grad)
-                    variance = pl.add(pl.mul(pl.slice(second, [1, tile], [at, 0]), .999), pl.mul(square, 1. - .999))
-                    denominator = pl.add(pl.sqrt(pl.div(variance, bias2)), 1e-8)
-                    delta = pl.div(pl.mul(mean, rate), pl.mul(denominator, bias1))
-                    master[at:at + 1, :] = pl.sub(pl.slice(master, [1, tile], [at, 0]), delta)
-                    first[at:at + 1, :] = mean
-                    second[at:at + 1, :] = variance
-
-    @pl.jit.host
-    def step(
-        execution: pl.Tensor[[world, size], execution_dtype],
-        state: pl.InOut[pl.Tensor[[lanes, 4, size], pl.FP32]],
-        rate: pl.Scalar[pl.FP32], bias1: pl.Scalar[pl.FP32], bias2: pl.Scalar[pl.FP32],
-        clip: pl.Scalar[pl.FP32], initialize: pl.Scalar[pl.INT32],
-    ):
-        for rank in pl.range(lanes):
-            step_rank(execution[rank], state[rank], rate, bias1, bias2, clip, initialize, device=rank)
-
-    peer_stride = 1 if replicated else tp
-
-    @pl.jit
-    def publish_rank(
-        state: pl.Tensor[[4, size], pl.FP32], execution: pl.Out[pl.Tensor[[size], execution_dtype]],
-        window: pld.DistributedTensor[[rows, tile], execution_dtype],
-        signal: pld.DistributedTensor[[1, 1], pl.INT32], rank: pl.Scalar[pl.INT32], epoch: pl.Scalar[pl.INT32],
-    ):
-        master = pl.reshape(state[0], [rows, tile])
-        weight = pl.reshape(execution, [rows, tile])
-        with pl.spmd(rows // packet, name_hint="orthrus_cast_draft_head") as cast:
+        with pl.spmd(rows // packet, name_hint="orthrus_apply_and_cast_draft_head") as updated_weights:
             index = pl.tile.get_block_idx() * packet
             for offset in pl.range(packet):
-                row = index + offset
-                value = pl.slice(master, [1, tile], [row, 0])
+                at = index + offset
+                grad = pl.mul(pl.slice(gradient, [1, tile], [at, 0]), clip)
+                mean = pl.add(pl.mul(pl.slice(first, [1, tile], [at, 0]), .9), pl.mul(grad, 1. - .9))
+                square = pl.mul(grad, grad)
+                variance = pl.add(pl.mul(pl.slice(second, [1, tile], [at, 0]), .999), pl.mul(square, 1. - .999))
+                denominator = pl.add(pl.sqrt(pl.div(variance, bias2)), 1e-8)
+                delta = pl.div(pl.mul(mean, rate), pl.mul(denominator, bias1))
+                updated = pl.sub(pl.slice(master, [1, tile], [at, 0]), delta)
+                master[at:at + 1, :] = updated
+                first[at:at + 1, :] = mean
+                second[at:at + 1, :] = variance
                 if not fp32:
-                    value = pl.cast(value, pl.BF16, mode="rint")
-                weight[row:row + 1, :] = value
-        with pl.spmd(rows // packet, deps=[cast], name_hint="orthrus_publish_draft_head") as sent:
+                    updated = pl.cast(updated, pl.BF16, mode="rint")
+                weight[at:at + 1, :] = updated
+        with pl.spmd(rows // packet, deps=[updated_weights], name_hint="orthrus_publish_draft_head") as sent:
             row = pl.tile.get_block_idx() * packet
             for peer in pl.range(rank + peer_stride, world, peer_stride):
                 pld.tensor.put(dst=window, peer=peer, src=weight, dst_offsets=[row, 0],
@@ -227,9 +224,10 @@ def make_packed_adam_programs(size, replicated, fp32, *, world, tp):
                 weight[row:row + 1, :] = window[row:row + 1, :]
 
     @pl.jit.host
-    def publish(
+    def apply_publish(
         execution: pl.Out[pl.Tensor[[world, size], execution_dtype]],
-        state: pl.Tensor[[lanes, 4, size], pl.FP32], epoch: pl.Scalar[pl.INT32],
+        state: pl.InOut[pl.Tensor[[lanes, 4, size], pl.FP32]], epoch: pl.Scalar[pl.INT32],
+        rate: pl.Scalar[pl.FP32], bias1: pl.Scalar[pl.FP32], bias2: pl.Scalar[pl.FP32], clip: pl.Scalar[pl.FP32],
     ):
         space = pld.alloc_window_buffer([rows, tile], dtype=execution_dtype)
         signals = pld.alloc_window_buffer([1, 1], dtype=pl.INT32)
@@ -237,11 +235,12 @@ def make_packed_adam_programs(size, replicated, fp32, *, world, tp):
             window = pld.window(space, [rows, tile], dtype=execution_dtype)
             signal = pld.window(signals, [1, 1], dtype=pl.INT32)
             if rank < lanes:
-                publish_rank(state[rank], execution[rank], window, signal, rank, epoch, device=rank)
+                apply_publish_rank(state[rank], execution[rank], window, signal, rank, epoch,
+                                   rate, bias1, bias2, clip, device=rank)
             else:
                 publish_receive(execution[rank], window, signal, epoch, device=rank)
 
-    return stage, step, publish
+    return stage, initialize, apply_publish
 
 
 def compile_packed_adam(config, model, world, tp):
@@ -266,6 +265,7 @@ class PackedUpdate:
     stage_seconds: float
     optimizer_seconds: float
     publication_seconds: float
+    apply_publish_seconds: float = 0.
 
 
 @dataclass
@@ -320,7 +320,7 @@ class PackedAdam:
             weights = self._stack([self._flat(bank[parameter.name], size, layer) for bank in self.banks], self.ranks)
             state = self._allocate((4, size), ranks)
             _, initialize, _ = self.programs[parameter.program_key]
-            self.runtime.run(initialize, weights, state, 0., 1., 1., 1., 1, config=self.config)
+            self.runtime.run(initialize, weights, state, config=self.config)
             bound = self.params[key] = _ParameterState(weights, state)
         return bound
 
@@ -416,20 +416,11 @@ class PackedAdam:
         try:
             start = perf_counter()
             bias = 1. - .9 ** step, 1. - .999 ** step
-            apply_jobs = [(apply, (bound.weights, bound.state, rate, *bias, clip, 0))
-                          for (_, apply, _), bound in jobs]
-            batch_apply = getattr(self.runtime, "run_adam_apply", None)
-            if batch_apply is None:
-                for program, arguments in apply_jobs:
-                    self.runtime.run(program, *arguments, config=self.config)
-            else:
-                batch_apply(apply_jobs)
-            optimizer_seconds = perf_counter() - start
-            start = perf_counter()
-            for (_, _, publish), bound in jobs:
+            for (_, _, apply_publish), bound in jobs:
                 self.epoch += 1
-                self.runtime.run(publish, bound.weights, bound.state, self.epoch, config=self.config)
-            publication_seconds = perf_counter() - start
+                self.runtime.run(apply_publish, bound.weights, bound.state, self.epoch, rate, *bias, clip,
+                                 config=self.config)
+            apply_publish_seconds = perf_counter() - start
         except BaseException:
             # A failed device dispatch can leave some in-place state or execution shards changed.
             # The session must stop rather than serve a partially published head.
@@ -437,4 +428,4 @@ class PackedAdam:
             raise
         self.version = step
         return PackedUpdate(step, True, loss.rows, loss.value, norm, clip, reverse_seconds, stage_seconds,
-                            optimizer_seconds, publication_seconds)
+                            0., 0., apply_publish_seconds)

@@ -64,7 +64,7 @@ def bundle_program_names(layers):
     return tuple(names) + tuple(
         f"adam/{key}/{phase}"
         for key in _adam_entries(FLASH, TP_SIZE).values()
-        for phase in ("stage", "apply", "publish")
+        for phase in ("stage", "initialize", "apply-publish")
     )
 
 
@@ -83,7 +83,7 @@ def online_programs(geometry, layers, loss):
     )
     for (size, replicated, fp32), name in _adam_entries(model, tp).items():
         programs = make_packed_adam_programs(size, replicated, fp32, world=EP_SIZE, tp=tp)
-        for operation, program in zip(("stage", "apply", "publish"), programs, strict=True):
+        for operation, program in zip(("stage", "initialize", "apply-publish"), programs, strict=True):
             graphs[f"adam/{name}/{operation}"] = program
     return graphs
 
