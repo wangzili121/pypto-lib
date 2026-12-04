@@ -20,10 +20,9 @@ import torch
 from .. import config as C
 from ..device_views import resident_graph_argument
 from ..driver import manifest as target_manifest
-from .attention_history import packed_swa_controls
 from .forward import make_packed_draft_graph
 from .head import bind_head
-from .history import packed_history_lookup
+from .history import packed_history_lookup, window_plan
 from .indexer import INDEX_CAPACITIES
 from .inputs import draft_engram_prefix_rows
 from .packed_indexer import packed_index_prefix
@@ -238,7 +237,11 @@ class ResidentDraft:
         g = self.graphs
         image = self.inputs.fields[1]
         mask = self.mask_token_id
+        self._anchor_token = torch.empty(1, dtype=torch.int64)
         self._logit_rows = torch.arange(C.MAX_LOGIT_ROWS, dtype=torch.int32)
+        self._window_rows = image["window_rows"].numpy().reshape(-1)
+        self._window_starts = image["window_starts"].numpy()
+        self._window_bias = image["window_bias"].numpy()[0]
         image["pre_mix"].copy_(self.inputs.fields[0]["pre_mix"])
         image["draft_embeddings"][1].copy_(g.weights.lookup_rows(torch.tensor([mask], dtype=torch.int64))[0])
         prefix = draft_engram_prefix_rows(self.geometry.block)
@@ -251,11 +254,11 @@ class ResidentDraft:
     def _stage(self, handle, position, pages, anchor, candidates):
         block = self.geometry.block
         g = self.graphs
-        embedding = g.weights.lookup_rows(torch.tensor([anchor], dtype=torch.int64))[0]
+        embedding = g.weights.lookup_rows(self._anchor_token.fill_(anchor))[0]
         prefix = self._live_engram_rows
         provisional = [anchor] + [self.mask_token_id] * (prefix - 1)
         engram = g.engram.lookup(provisional, prefix, position, request_id=handle, commit=False)
-        window = packed_swa_controls(pages, position, self.geometry.pages)
+        window = window_plan(pages, position, self.geometry.pages)
         _, physical, visible = packed_index_prefix(pages, position, 1, bucket=self.geometry.buckets[0])
         half_visible = visible // 2
         half_pages = (half_visible + C.BLOCK_SIZE - 1) // C.BLOCK_SIZE
@@ -264,8 +267,10 @@ class ResidentDraft:
         image["engram_rows"][:, :prefix].copy_(engram)
         for name, table in zip(("draft_cos", "draft_sin"), g.rope_tables, strict=True):
             image[name][:, :block].copy_(table[:, position:position + block])
-        for name, value in zip(("window_rows", "window_starts", "window_spans", "window_bias"), window, strict=True):
-            image[name].copy_(value)
+        self._window_rows[:] = window.rows
+        self._window_starts[:] = window.contiguous_starts
+        self._window_bias.fill(0.)
+        self._window_bias[position:] = -1e30
         for family, prefix_pages, length in (("c1a", physical, visible),
                                              ("c2a", physical[:half_pages], half_visible)):
             table = image[f"{family}_table"].fill_(-1)
