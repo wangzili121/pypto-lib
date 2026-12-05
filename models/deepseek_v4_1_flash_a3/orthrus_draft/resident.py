@@ -242,6 +242,12 @@ class ResidentDraft:
         self._window_rows = image["window_rows"].numpy().reshape(-1)
         self._window_starts = image["window_starts"].numpy()
         self._window_bias = image["window_bias"].numpy()[0]
+        self._index_bucket = self.geometry.buckets[0]
+        self._page_capacity = self.geometry.pages
+        self._index_controls = tuple(
+            (image[f"{family}_table"].numpy()[0], image[f"{family}_visible"].numpy())
+            for family in ("c1a", "c2a")
+        )
         image["pre_mix"].copy_(self.inputs.fields[0]["pre_mix"])
         image["draft_embeddings"][1].copy_(g.weights.lookup_rows(torch.tensor([mask], dtype=torch.int64))[0])
         prefix = draft_engram_prefix_rows(self.geometry.block)
@@ -258,8 +264,9 @@ class ResidentDraft:
         prefix = self._live_engram_rows
         provisional = [anchor] + [self.mask_token_id] * (prefix - 1)
         engram = g.engram.lookup(provisional, prefix, position, request_id=handle, commit=False)
-        window = window_plan(pages, position, self.geometry.pages)
-        _, physical, visible = packed_index_prefix(pages, position, 1, bucket=self.geometry.buckets[0])
+        window = window_plan(pages, position, self._page_capacity)
+        _, physical, visible = packed_index_prefix(pages, position, 1, bucket=self._index_bucket)
+        page_ids = physical.numpy()
         half_visible = visible // 2
         half_pages = (half_visible + C.BLOCK_SIZE - 1) // C.BLOCK_SIZE
         image = self.inputs.fields[1]
@@ -271,11 +278,12 @@ class ResidentDraft:
         self._window_starts[:] = window.contiguous_starts
         self._window_bias.fill(0.)
         self._window_bias[position:] = -1e30
-        for family, prefix_pages, length in (("c1a", physical, visible),
-                                             ("c2a", physical[:half_pages], half_visible)):
-            table = image[f"{family}_table"].fill_(-1)
-            table[0, :prefix_pages.numel()].copy_(prefix_pages)
-            image[f"{family}_visible"].fill_(length)
+        for (table, lengths), count, length in zip(
+            self._index_controls, (len(page_ids), half_pages), (visible, half_visible), strict=True,
+        ):
+            table[:count] = page_ids[:count]
+            table[count:] = -1
+            lengths.fill(length)
         # The TP owner and peers share inputs, including padding. Only the owner
         # emits logits, so patch its indices after copying the peer image.
         self.inputs.images[2].copy_(self.inputs.images[1])
@@ -365,9 +373,10 @@ class ResidentDraft:
             sampled = self.sampled[:rows]
             source = self.ranks[owner]["sampled_ids"]
             g.runtime.copy_from(sampled.data_ptr(), source.data_ptr, sampled.nbytes, worker_id=owner)
-            if not bool((sampled[:, C.SAMPLED_FINITE_COLUMN] == 1).all()):
+            ids = sampled[:, :C.SAMPLED_FINITE_COLUMN + 1].tolist()
+            if any(row[C.SAMPLED_FINITE_COLUMN] != 1 for row in ids):
                 raise FloatingPointError("Nonfinite Orthrus draft logits")
-            proposals[record.handle] = sampled[:candidates, 0].tolist()
+            proposals[record.handle] = [row[0] for row in ids[:candidates]]
         if student is not None:
             self.student = student
         self.last_propose_seconds = dict(

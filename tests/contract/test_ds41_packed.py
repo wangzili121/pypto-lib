@@ -334,6 +334,7 @@ def test_draft_capture_is_exposed_after_finite_sampled_rows():
     draft.counts = torch.zeros(c.EP_SIZE, dtype=torch.int32)
     sampled = torch.zeros((c.MAX_LOGIT_ROWS, c.SAMPLED_IDS_PAD), dtype=torch.int32)
     sampled[:7, 0] = torch.arange(7)
+    sampled[:3, c.SAMPLED_FINITE_COLUMN] = 1
     draft.sampled = torch.empty_like(sampled)
     draft.ranks = [{"sampled_ids": SimpleNamespace(data_ptr=sampled.data_ptr())} for _ in range(c.EP_SIZE)]
     binding = _CaptureBinding((object(), owner), object(), FinalState(object(), object()), {owner: {}})
@@ -449,6 +450,46 @@ def test_online_adam_batches_diagnostics_before_publishing(monkeypatch, tp):
     assert not failed.applied and failed.version == 1 and failed.gradient_norm is None
     assert copies == list(range(tp))
     assert operations == ["stage"] * 14 + ["read"]
+
+
+@pytest.mark.parametrize("last_layers", (1, 2, 4))
+def test_online_backward_stops_at_the_frozen_prefix(last_layers):
+    from models.deepseek_v4_1_flash_a3.orthrus_draft.online.learner import ResidentLearner
+
+    learner = ResidentLearner.__new__(ResidentLearner)
+    learner.draft = SimpleNamespace(student=object(), last_layers=last_layers)
+    learner.loss = lambda student, teacher: teacher
+    learner.lm_head = lambda loss: loss
+    learner.final = lambda student, value: value
+    learner.ffn_post = lambda student, boundary, *, layer: layer
+    learner.dispatch = lambda student, post: post
+    learner.experts = lambda packets: packets
+    learner.ffn_input = lambda student, packets, expert: expert
+    learner.ffn_mhc = lambda student, post, collapsed: collapsed
+    layer_output, parameter_gradient, propagated = [], [], []
+
+    def attention_post(student, layer, *, propagate_input):
+        layer_output.append((layer, propagate_input))
+        return layer
+
+    def step(differentiate, *, rate):
+        assert rate == 1e-5
+        return differentiate(parameter_gradient.append)
+
+    learner.attention_post = attention_post
+    learner.wo = learner.attention = lambda student, layer: layer
+    learner.qkv = lambda student, layer: layer
+    learner.attention_input = lambda student, layer: propagated.append(layer)
+    learner.optimizer = SimpleNamespace(update=step)
+
+    teacher = object()
+    assert learner.update(teacher, rate=1e-5) is teacher
+    layers = list(range(c.FLASH.num_hidden_layers - 1, c.FLASH.num_hidden_layers - last_layers - 1, -1))
+    assert parameter_gradient == layers
+    assert propagated == layers[:-1]
+    assert layer_output == [(layer, layer != layers[-1]) for layer in layers]
+    assert learner.draft.student is None
+
 
 
 def test_attention_vjp_uploads_fresh_controls_once_per_active_rank(monkeypatch):

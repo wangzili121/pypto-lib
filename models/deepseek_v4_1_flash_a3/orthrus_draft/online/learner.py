@@ -66,17 +66,18 @@ class ResidentLearner:
             boundary = self.final(student, lm_grad)
             stop = C.FLASH.num_hidden_layers - self.draft.last_layers
             for layer in range(C.FLASH.num_hidden_layers - 1, stop - 1, -1):
+                propagate_input = layer > stop
                 post = self.ffn_post(student, boundary, layer=layer)
                 packets = self.dispatch(student, post)
                 expert = self.experts(packets)
                 collapsed = self.ffn_input(student, packets, expert)
                 mixed = self.ffn_mhc(student, post, collapsed)
-                post = self.attention_post(student, mixed)
+                post = self.attention_post(student, mixed, propagate_input=propagate_input)
                 wo = self.wo(student, post)
                 attention = self.attention(student, wo)
                 projection = self.qkv(student, attention)
                 consume(projection)
-                if layer > stop:
+                if propagate_input:
                     boundary = self.attention_input(student, projection)
             return loss
 
