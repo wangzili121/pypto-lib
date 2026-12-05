@@ -57,7 +57,7 @@ class PackedSession:
         self.last_verify_seconds = {}
         self._pages_per_slot = (context + C.BLOCK_SIZE - 1) // C.BLOCK_SIZE
         self._window_offsets = np.arange(C.FLASH.sliding_window, dtype=np.int32)
-        self._physical_pages = torch.arange(slots * self._pages_per_slot, dtype=torch.int32)
+        self._physical_pages = np.arange(slots * self._pages_per_slot, dtype=np.int32)
 
     def _ready(self):
         if self.failed:
@@ -217,9 +217,9 @@ class PackedSession:
         g = self.graphs
         # Prefill and Decode share the same packed positions, page maps and cache allocations.
         template = g.host_io["idle_inputs"][0]
-        table = torch.full_like(template["c1a_index_block_table"], -1)
-        half = torch.full_like(template["c2a_index_block_table"], -1)
-        state = torch.full_like(template["state_block_table"], -1)
+        table = np.full(template["c1a_index_block_table"].shape, -1, dtype=np.int32)
+        half = np.full(template["c2a_index_block_table"].shape, -1, dtype=np.int32)
+        state = np.full(template["state_block_table"].shape, -1, dtype=np.int32)
         lengths, ids, positions, owners, lookups, sampled = [], [], [], [], [], []
         if not index:
             # Equal-length rows retain caller order. Sample selection remains keyed by handle.
@@ -249,6 +249,7 @@ class PackedSession:
             elif end >= record.prompt_length:
                 sampled.append((handle, len(ids) - 1))
         count = len(ids)
+        table, half, state = map(torch.from_numpy, (table, half, state))
         values = dict(g.host_io["idle_inputs"][0 if not index else 1])
         pos = torch.tensor(positions, dtype=torch.int32)
         req = torch.tensor(owners, dtype=torch.int32)
@@ -262,23 +263,22 @@ class PackedSession:
             out[:value.shape[0]] = value
             return out
         starts = torch.tensor([0, *lengths, *([count] * (self.slots - len(group)))], dtype=torch.int32)
-        rows = torch.full((C.MAX_LOGIT_ROWS,), -1, dtype=torch.int32)
-        for row, (_, source) in enumerate(sampled):
-            rows[row] = source
+        logit_rows = np.full(C.MAX_LOGIT_ROWS, -1, dtype=np.int32)
+        logit_rows[:len(sampled)] = [source for _, source in sampled]
         emb = g.weights.lookup_rows(torch.tensor(ids, dtype=torch.int64))
         initial = torch.zeros((capacity, C.FLASH.hc_mult), dtype=torch.float32)
         initial[:, 0] = 1
         engram = torch.zeros((2, capacity, template["engram_lookup"].shape[-1]), dtype=torch.bfloat16)
-        if len(lookups) == 1:
-            engram[:, :count].copy_(lookups[0])
-        elif lookups:
-            engram[:, :count] = torch.cat(lookups, dim=1)
+        first = 0
+        for lookup, end in zip(lookups, lengths, strict=True):
+            engram[:, first:end].copy_(lookup)
+            first = end
         window_slots = pad(slots)
         # Decode consumes FP32 residual input. Widen while filling the padded
         # tensor instead of materializing both padded BF16 and FP32 arrays.
         values.update(embedding=pad(emb, 0, dtype=torch.float32 if index else None),
                       initial_pre=initial, engram_lookup=engram,
-                      logit_rows=rows, c2a_index_block_table=half, c1a_index_block_table=table,
+                      logit_rows=torch.from_numpy(logit_rows), c2a_index_block_table=half, c1a_index_block_table=table,
                       state_block_table=state, c1a_compressed_slots=window_slots,
                       c2a_compressed_slots=pad(compressed))
         for name, value in (("window_slots", window_slots), ("window_indices", pad(window)),

@@ -543,6 +543,53 @@ def test_attention_vjp_uploads_fresh_controls_once_per_active_rank(monkeypatch):
         assert copies == expected_uploads
 
 
+def test_expert_reverse_reuses_weight_views_across_owners(monkeypatch):
+    import sys
+    from math import prod
+
+    from models.deepseek_v4_1_flash_a3.orthrus_draft.online.expert_reverse import PackedExpertReverse
+
+    def tensor(ptr, shape, dtype, *, buffer, byte_offset=0):
+        return SimpleNamespace(data_ptr=ptr, shape=shape, dtype=dtype, buffer=buffer, byte_offset=byte_offset)
+
+    stub = SimpleNamespace(
+        DeviceTensor=tensor, StackedDeviceTensor=lambda shards, shape, ranks: SimpleNamespace(
+            shards=tuple(shards), full_shape=shape, worker_ids=ranks,
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "pypto.runtime", stub)
+
+    def allocate(shape, dtype, *, worker_id):
+        return tensor(worker_id + 1, shape, dtype, buffer=object())
+
+    launches = []
+    runtime = SimpleNamespace(alloc_tensor=allocate, run=lambda _, *args, config: launches.append(args))
+    banks = []
+    names = ("routed_w1", "routed_w1_scale", "routed_w3", "routed_w3_scale", "routed_w2", "routed_w2_scale")
+    for rank in range(8):
+        banks.append({name: tensor(4096 * (rank + 1) + 64, (), torch.float32 if name.endswith("_scale") else torch.int8,
+                                   buffer=object(), byte_offset=64) for name in names})
+    reverse = PackedExpertReverse(runtime, None, "reverse", banks, 16, 128, 64, 6, 2, 4)
+    for layer, owner in ((39, 0), (38, 4), (39, 4)):
+        packets = SimpleNamespace(layer=layer, owner=owner, metadata=None, input=None, gradient=None, weights=None,
+                                  rows=7, epoch=3)
+        result = reverse(packets)
+        assert result.owner == owner and result.layer == layer
+
+    for args, layer in zip(launches, (39, 38, 39), strict=True):
+        for packed, shape, name in zip(args[4:10], reverse.shape, names, strict=True):
+            assert packed.full_shape == (8, *shape) and packed.worker_ids == tuple(range(8))
+            for view, bank in zip(packed.shards, banks, strict=True):
+                allocation = bank[name]
+                offset = layer * prod(shape) * allocation.dtype.itemsize
+                assert view.data_ptr == allocation.data_ptr + offset
+                assert view.byte_offset == allocation.byte_offset + offset
+                assert view.buffer is allocation.buffer and view.dtype == allocation.dtype
+    assert all(a is b for a, b in zip(launches[0][4:10], launches[2][4:10], strict=True))
+    assert [args[-1] for args in launches] == [1, 1, 2]
+
+
+
 def test_decode_excludes_touched_pages_beyond_visible_prefix():
     session, _ = _make_verify_target()
     handle = session.admit("boundary", 0, 253)
