@@ -373,6 +373,8 @@ class PackedAttentionVJP:
         import torch
         from pypto.runtime import DeviceTensor, StackedDeviceTensor
 
+        from ...replay import DecodeInputs
+
         self.runtime, self.config, self.graph = proposer.runtime, proposer.config, graph
         self.banks = proposer.ranks
         self.ranks = tuple(range(proposer.world))
@@ -388,8 +390,14 @@ class PackedAttentionVJP:
             "attention_tape_lengths": (self.block,),
             "attention_tape_selection": (self.block, TOPK),
         }
-        self.controls = tuple(self._allocate(shape, dtype) for shape, dtype in (
-            ((WINDOW // 16, 16), torch.int32), ((WINDOW // 16,), torch.int32), ((1, WINDOW), torch.float32),
+        self.control_inputs = DecodeInputs({
+            "rows": torch.zeros((WINDOW // 16, 16), dtype=torch.int32),
+            "starts": torch.zeros((WINDOW // 16,), dtype=torch.int32),
+            "bias": torch.zeros((1, WINDOW), dtype=torch.float32),
+        })
+        control_banks = [self.control_inputs.bind(self.runtime, rank) for rank in self.ranks]
+        self.controls = tuple(self._stack(shards) for shards in zip(
+            *(bank.values() for bank in control_banks), strict=True,
         ))
         self.control_key = None
         self.outputs = tuple(self._allocate(shape, torch.float32) for shape in (
@@ -423,10 +431,10 @@ class PackedAttentionVJP:
         key = (student.owner, student.position, student.pages)
         if key != self.control_key:
             rows, starts, _, bias = packed_swa_controls(student.pages, student.position, self.pages)
-            for values, tensor in zip((rows, starts, bias), self.controls, strict=True):
-                for rank in range(seed.owner, seed.owner + self.tp):
-                    shard = tensor.shards[rank]
-                    self.runtime.copy_to(shard.data_ptr, values.data_ptr(), values.nbytes, worker_id=rank)
+            for field, values in zip(self.control_inputs.fields[0].values(), (rows, starts, bias), strict=True):
+                field.copy_(values)
+            for rank in range(seed.owner, seed.owner + self.tp):
+                self.control_inputs.upload_image(self.runtime, rank, 0)
             self.control_key = key
         captured = tuple(self._stack([
             self._view(student.ffn_tape.get(rank, bank)[name], shape, slot * prod(shape))

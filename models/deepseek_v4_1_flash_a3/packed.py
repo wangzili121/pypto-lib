@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from itertools import groupby
 from time import perf_counter
 
+import numpy as np
 import torch
 
 from . import config as C
@@ -55,7 +56,8 @@ class PackedSession:
         self._sampled_output = None
         self.last_verify_seconds = {}
         self._pages_per_slot = (context + C.BLOCK_SIZE - 1) // C.BLOCK_SIZE
-        self._window_offsets = torch.arange(C.FLASH.sliding_window, dtype=torch.int64)
+        self._window_offsets = np.arange(C.FLASH.sliding_window, dtype=np.int32)
+        self._physical_pages = torch.arange(slots * self._pages_per_slot, dtype=torch.int32)
 
     def _ready(self):
         if self.failed:
@@ -232,7 +234,7 @@ class PackedSession:
             record.pages.extend(range(base + len(record.pages), base + needed))
             # Retain ownership of trailing pages so slot release clears writes
             # from rejected candidates. Only live pages enter this dispatch.
-            physical = torch.tensor(record.pages[:needed], dtype=torch.int32)
+            physical = self._physical_pages[base:base + needed]
             table[row, :needed] = physical
             n_half = (end // 2 + C.BLOCK_SIZE - 1) // C.BLOCK_SIZE
             half[row, :n_half] = physical[:n_half]
@@ -297,21 +299,23 @@ class PackedSession:
     def _decode_cache_rows(self, positions, requests, table):
         # _inputs builds these tables from the live prefix. Its row labels and
         # logical pages are already bounded by the admitted history.
-        pos = positions.to(torch.int64)
-        req = requests.to(torch.int64)
-        start = (pos + 1 - len(self._window_offsets)).clamp_min_(0)
+        pos = positions.numpy()
+        req = requests.numpy()
+        pages = table.numpy()
+        start = np.maximum(pos + 1 - len(self._window_offsets), 0)
         visible = start[:, None] + self._window_offsets
-        last = pos[:, None] - start[:, None]
-        physical = table[req[:, None], visible.clamp_max_(pos[:, None]) // C.BLOCK_SIZE]
-        window = physical * C.BLOCK_SIZE + visible.remainder_(C.BLOCK_SIZE).int()
-        slots = window.gather(1, last).flatten().long()
-        window.masked_fill_(self._window_offsets > last, -1)
+        active = visible <= pos[:, None]
+        window = pages[req[:, None], np.minimum(visible, pos[:, None]) // C.BLOCK_SIZE]
+        window *= C.BLOCK_SIZE
+        window += visible % C.BLOCK_SIZE
+        slots = window[np.arange(len(pos)), pos - start].astype(np.int64)
+        window[~active] = -1
         logical = pos // 2
         # C2A aliases the prefix of this page table. Only the second row
         # of each pair publishes a compressed row.
-        compressed = table[req, logical // C.BLOCK_SIZE].long() * C.BLOCK_SIZE + logical.remainder_(C.BLOCK_SIZE)
-        compressed.masked_fill_(pos % 2 == 0, -1)
-        return slots, window, compressed
+        compressed = pages[req, logical // C.BLOCK_SIZE].astype(np.int64) * C.BLOCK_SIZE + logical % C.BLOCK_SIZE
+        compressed[pos % 2 == 0] = -1
+        return torch.from_numpy(slots), torch.from_numpy(window), torch.from_numpy(compressed)
 
     def _dispatch(self, groups, index, capacity, *, sample_all=False, greedy_ids=False):
         g = self.graphs

@@ -451,6 +451,57 @@ def test_online_adam_batches_diagnostics_before_publishing(monkeypatch, tp):
     assert operations == ["stage"] * 14 + ["read"]
 
 
+def test_attention_vjp_uploads_fresh_controls_once_per_active_rank(monkeypatch):
+    import pypto.runtime
+    from models.deepseek_v4_1_flash_a3.orthrus_draft.attention_history import packed_swa_controls
+    from models.deepseek_v4_1_flash_a3.orthrus_draft.online.attention_vjp import PackedAttentionVJP
+
+    def tensor(ptr, shape, dtype, *, buffer, byte_offset=0):
+        return SimpleNamespace(data_ptr=ptr, shape=tuple(shape), dtype=dtype, buffer=buffer,
+                               byte_offset=byte_offset, nbytes=buffer.nbytes)
+
+    def allocate(shape, dtype, *, worker_id, init=None):
+        value = torch.empty(shape, dtype=dtype) if init is None else init.clone()
+        return tensor(value.data_ptr(), shape, dtype, buffer=value)
+
+    copies = []
+
+    def copy_to(dst, src, size, *, worker_id):
+        copies.append(worker_id)
+        ctypes.memmove(dst, src, size)
+
+    def run(program, *args, config):
+        for bound, expected in zip(args[9:12], controls, strict=True):
+            for shard in bound.shards[owner:owner + tp]:
+                observed = torch.empty_like(expected)
+                ctypes.memmove(observed.data_ptr(), shard.data_ptr, observed.nbytes)
+                assert torch.equal(observed, expected)
+
+    monkeypatch.setattr(pypto.runtime, "DeviceTensor", tensor)
+    monkeypatch.setattr(pypto.runtime, "StackedDeviceTensor",
+                        lambda shards, shape, workers: SimpleNamespace(shards=tuple(shards)))
+    tp, pages = c.TP_SIZE, 4
+    runtime = SimpleNamespace(alloc_tensor=allocate, copy_to=copy_to, run=run)
+    unused = SimpleNamespace(shape=(1,))
+    banks = [{"window_lookup": unused, "compressed_lookup": unused, "draft_sink": unused}] * (2 * tp)
+    proposer = SimpleNamespace(runtime=runtime, config=None, ranks=banks, world=len(banks), block=16,
+                               tp=tp, pages=pages, last_layers=2)
+    vjp = PackedAttentionVJP(proposer, "vjp", SimpleNamespace(num_hidden_layers=40))
+    monkeypatch.setattr(vjp, "_cache", lambda *_: None)
+    monkeypatch.setattr(vjp, "_view", lambda *_: unused)
+    for owner, position, expected_uploads in ((tp, 255, list(range(tp, 2 * tp))), (tp, 255, []),
+                                              (0, 129, list(range(tp))), (tp, 255, list(range(tp, 2 * tp)))):
+        student = SimpleNamespace(owner=owner, position=position, pages=(2, 0),
+                                  ffn_tape=dict.fromkeys(range(len(banks)), dict.fromkeys(vjp.tape_shapes)))
+        seed = SimpleNamespace(owner=owner, layer=39, rows=7, context=None, residual=None,
+                               parameter_gradients=None)
+        rows, starts, _, bias = packed_swa_controls(student.pages, position, pages)
+        controls = rows, starts, bias
+        copies.clear()
+        vjp(student, seed)
+        assert copies == expected_uploads
+
+
 def test_decode_excludes_touched_pages_beyond_visible_prefix():
     session, _ = _make_verify_target()
     handle = session.admit("boundary", 0, 253)

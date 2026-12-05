@@ -17,6 +17,7 @@ if not __package__:
 
 import math
 
+import numpy as np
 import pypto.language as pl
 import torch
 
@@ -357,7 +358,6 @@ class HostEngram:
     """
 
     def __init__(self, checkpoint, tokenizer):
-        import numpy as np
         from tokenizers import Regex, normalizers
 
         self.checkpoint = checkpoint
@@ -420,16 +420,26 @@ class HostEngram:
         padding = torch.full((ngram - 1 - tail.numel(),), self.pad_id, dtype=torch.int64)
         window = torch.cat((padding, tail, mapped))
         tokens = window.unfold(0, ngram, 1).flip(-1) if mapped.numel() else window.new_empty((0, ngram))
-        products = tokens.unsqueeze(0) * self.multipliers.unsqueeze(1)
-        rolling, hashes = products[..., 0], []
-        for shift in range(1, M.engram_max_ngram_size):
-            rolling = torch.bitwise_xor(rolling, products[..., shift])
-            begin = (shift - 1) * M.engram_n_heads
-            primes = self.primes[:, begin:begin + M.engram_n_heads].unsqueeze(1)
-            hashes.append(rolling.unsqueeze(-1) % primes)
+        if mapped.numel() <= 32:
+            # Short Draft/Verify blocks do not amortize the Torch op dispatches.
+            products = tokens.numpy()[None, :, :] * self.multipliers.numpy()[:, None, :]
+            rolling = np.bitwise_xor.accumulate(products, axis=-1)[..., 1:]
+            hashes = rolling.repeat(M.engram_n_heads, axis=-1)
+            hashes %= self.primes.numpy()[:, None, :]
+            hashes += self.offsets.numpy()[:, None, :]
+            result = torch.from_numpy(hashes)
+        else:
+            products = tokens.unsqueeze(0) * self.multipliers.unsqueeze(1)
+            rolling, hashes = products[..., 0], []
+            for shift in range(1, ngram):
+                rolling = torch.bitwise_xor(rolling, products[..., shift])
+                begin = (shift - 1) * M.engram_n_heads
+                primes = self.primes[:, begin:begin + M.engram_n_heads].unsqueeze(1)
+                hashes.append(rolling.unsqueeze(-1) % primes)
+            result = torch.cat(hashes, dim=-1) + self.offsets.unsqueeze(1)
         if commit:
             self.history[request_id] = torch.cat((history[:start_pos], mapped))
-        return torch.cat(hashes, dim=-1) + self.offsets.unsqueeze(1)
+        return result
 
     def lookup(self, token_ids, capacity, start_pos=0, *, request_id=0, commit=True):
         """Read current rows and group-32 FP32 scales into [2, capacity, 6144] BF16.
