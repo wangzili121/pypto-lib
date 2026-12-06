@@ -590,6 +590,57 @@ def test_expert_reverse_reuses_weight_views_across_owners(monkeypatch):
 
 
 
+def test_ffn_input_vjp_reuses_weights_but_uses_the_current_capture(monkeypatch):
+    import sys
+
+    from models.deepseek_v4_1_flash_a3.orthrus_draft.online.ffn_input_vjp import PackedFFNInputVJP
+
+    def tensor(ptr, shape, dtype, *, buffer, byte_offset=0):
+        return SimpleNamespace(data_ptr=ptr, shape=shape, dtype=dtype, buffer=buffer, byte_offset=byte_offset)
+
+    monkeypatch.setitem(sys.modules, "pypto.runtime", SimpleNamespace(
+        DeviceTensor=tensor, StackedDeviceTensor=lambda shards, shape, ranks: SimpleNamespace(
+            shards=tuple(shards), full_shape=shape, worker_ids=ranks,
+        ),
+    ))
+    runtime = SimpleNamespace(alloc_tensor=lambda shape, dtype, worker_id: tensor(
+        worker_id, shape, dtype, buffer=object(),
+    ))
+    launches = []
+    runtime.run = lambda graph, *args, config: launches.append(args)
+    names = ("shared_w13", "shared_w1_scale", "shared_w3_scale", "shared_w2", "shared_w2_scale",
+             "gate_weight", "ffn_norm_weight")
+    tapes = ("ffn_tape_vectors", "ffn_tape_route_ids")
+    ranks = 8
+    banks = [{name: tensor(rank * 4096, (1,), torch.float32, buffer=object(), byte_offset=128)
+              for name in names} for rank in range(ranks)]
+    ordinary = [{name: tensor(rank, (1,), torch.float32, buffer=object())
+                 for name in tapes} for rank in range(ranks)]
+    proposer = SimpleNamespace(runtime=runtime, config=None, world=ranks, tp=4, last_layers=2,
+                               block=16, ranks=ordinary)
+    model = SimpleNamespace(num_hidden_layers=40, hidden_size=128, moe_intermediate_size=64, n_routed_experts=8)
+    actor = PackedFFNInputVJP(proposer, "ffn-input", banks, model)
+
+    for layer, owner in ((39, 0), (38, 4), (39, 4)):
+        capture = {name: tensor(100 + owner, (1,), torch.float32, buffer=object()) for name in tapes}
+        student = SimpleNamespace(ffn_tape={owner: capture})
+        seed = SimpleNamespace(layer=layer, owner=owner, rows=7, input=None, route=None)
+        assert actor(student, SimpleNamespace(local_gradient=None), seed).layer == layer
+        for live, name in zip(launches[-1][:2], tapes, strict=True):
+            assert live.shards[owner] is capture[name]
+            peer = 4 if owner == 0 else 0
+            assert live.shards[peer] is ordinary[peer][name]
+
+    for first, other_layer, last in zip(*(args[5:12] for args in launches), strict=True):
+        assert first is last and other_layer is not first
+        for item, previous in zip(first.shards, other_layer.shards, strict=True):
+            layer_bytes = torch.Size(item.shape).numel() * item.dtype.itemsize
+            assert item.byte_offset == previous.byte_offset + layer_bytes
+            assert item.data_ptr == previous.data_ptr + layer_bytes
+            assert item.buffer is previous.buffer
+
+
+
 def test_decode_excludes_touched_pages_beyond_visible_prefix():
     session, _ = _make_verify_target()
     handle = session.admit("boundary", 0, 253)

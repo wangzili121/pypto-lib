@@ -97,12 +97,13 @@ def make_packed_shared_expert_vjp(rows, hidden, intermediate, limit, *, inline=F
         grad_hidden = pl.create_tensor([rows, intermediate], dtype=pl.FP32)
         down_vjp(scaled_dy, w2, grad_hidden)
         grad_paired = pl.create_tensor([rows, paired], dtype=pl.BF16)
-        with pl.spmd(rows * (intermediate // panel), name_hint="orthrus_shared_swiglu_vjp"):
+        panels_per_row = intermediate // panel
+        active_panels = active * panels_per_row
+        # Inactive rows need one zero write each; only live rows use per-panel derivatives.
+        with pl.spmd(active_panels + rows - active, name_hint="orthrus_shared_swiglu_vjp"):
             task = pl.tile.get_block_idx()
-            row, col = task // (intermediate // panel), task % (intermediate // panel) * panel
-            dgate = pl.full([1, panel], dtype=pl.FP32, value=0.)
-            dup = pl.full([1, panel], dtype=pl.FP32, value=0.)
-            if row < active:
+            if task < active_panels:
+                row, col = task // panels_per_row, task % panels_per_row * panel
                 gate_raw = pl.cast(pl.slice(gate_up, [1, panel], [row, 2 * col]), pl.FP32)
                 up_raw = pl.cast(pl.slice(gate_up, [1, panel], [row, 2 * col + panel]), pl.FP32)
                 gate = pl.minimum(gate_raw, limit)
@@ -116,12 +117,15 @@ def make_packed_shared_expert_vjp(rows, hidden, intermediate, limit, *, inline=F
                                    pl.add(pl.neg(pl.cmp(up_raw, limit, cmp_type=4)), 1.))
                 dgate = pl.mul(pl.mul(pl.mul(grad, up), dsilu), active_gate)
                 dup = pl.mul(pl.mul(grad, silu), active_up)
-            grad_paired[row:row + 1, 2 * col:2 * col + panel] = pl.cast(
-                pl.mul(dgate, s1[:, col:col + panel]), pl.BF16, mode="rint",
-            )
-            grad_paired[row:row + 1, 2 * col + panel:2 * col + 2 * panel] = pl.cast(
-                pl.mul(dup, s3[:, col:col + panel]), pl.BF16, mode="rint",
-            )
+                grad_paired[row:row + 1, 2 * col:2 * col + panel] = pl.cast(
+                    pl.mul(dgate, s1[:, col:col + panel]), pl.BF16, mode="rint",
+                )
+                grad_paired[row:row + 1, 2 * col + panel:2 * col + 2 * panel] = pl.cast(
+                    pl.mul(dup, s3[:, col:col + panel]), pl.BF16, mode="rint",
+                )
+            else:
+                row = active + task - active_panels
+                grad_paired[row:row + 1, :] = pl.full([1, paired], dtype=pl.BF16, value=0.)
         paired_vjp(grad_paired, w13, dx)
         return dx
 

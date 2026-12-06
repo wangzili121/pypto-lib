@@ -8,6 +8,29 @@
 # -----------------------------------------------------------------------------------------------------------
 """Typed views into shared resident device allocations."""
 
+from functools import cache
+from math import prod
+
+
+def resident_layer_weights(layouts, ranks):
+    """Bind immutable weight shards once per layer for the lifetime of a worker."""
+    from pypto.runtime import DeviceTensor, StackedDeviceTensor
+
+    @cache
+    def bind(layer):
+        weights = []
+        for shape, banks in layouts:
+            elements = layer * prod(shape)
+            shards = []
+            for bank in banks:
+                offset = elements * bank.dtype.itemsize
+                shards.append(DeviceTensor(bank.data_ptr + offset, shape, bank.dtype, buffer=bank.buffer,
+                                           byte_offset=bank.byte_offset + offset))
+            weights.append(StackedDeviceTensor(shards, (len(ranks), *shape), ranks))
+        return tuple(weights)
+
+    return bind
+
 
 def _device_view(allocation, value, base_offset=0):
     """Bind a contiguous typed view to the allocation's owning Buffer."""

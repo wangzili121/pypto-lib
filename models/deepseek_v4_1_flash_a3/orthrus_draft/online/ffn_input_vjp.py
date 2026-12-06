@@ -9,9 +9,9 @@
 """Finish the packed MoE VJP and return the collapsed FFN gradient to its owner."""
 
 from dataclasses import dataclass
-from math import prod
 from time import perf_counter
 
+from ...device_views import resident_layer_weights
 from ..ffn_tape import packed_ffn_tape_shapes
 from .router_vjp import make_packed_router_vjp
 from .shared_expert_vjp import make_packed_shared_expert_vjp
@@ -157,21 +157,22 @@ class PackedFFNInputGradient:
 class PackedFFNInputVJP:
     def __init__(self, proposer, graph, banks, model):
         import torch
-        from pypto.runtime import DeviceTensor, StackedDeviceTensor
+        from pypto.runtime import StackedDeviceTensor
 
         self.runtime, self.config, self.graph = proposer.runtime, proposer.config, graph
         self.ranks = tuple(range(proposer.world))
         self.owners = self.ranks[::proposer.tp]
         self.epochs = {owner: 0 for owner in self.owners}
-        self.device_tensor, self.stacked = DeviceTensor, StackedDeviceTensor
+        self.stacked = StackedDeviceTensor
         self.first_layer = model.num_hidden_layers - proposer.last_layers
         hidden, inter = model.hidden_size, model.moe_intermediate_size
-        self.weights = tuple((shape, tuple(rank[key] for rank in banks)) for key, shape in (
+        layouts = tuple((shape, tuple(rank[key] for rank in banks)) for key, shape in (
             ("shared_w13", (2 * inter // 32 * hidden, 32)),
             ("shared_w1_scale", (1, inter)), ("shared_w3_scale", (1, inter)),
             ("shared_w2", (hidden // 32 * inter, 32)), ("shared_w2_scale", (1, hidden)),
             ("gate_weight", (model.n_routed_experts, hidden)), ("ffn_norm_weight", (1, hidden)),
         ))
+        self._layer_weights = resident_layer_weights(layouts, self.ranks)
         self.tape = {key: tuple(rank[key] for rank in proposer.ranks)
                      for key in ("ffn_tape_vectors", "ffn_tape_route_ids")}
         self.output = self._stack([self.runtime.alloc_tensor((proposer.block, hidden), torch.float32, worker_id=rank)
@@ -179,15 +180,6 @@ class PackedFFNInputVJP:
 
     def _stack(self, shards, ranks):
         return self.stacked(shards, (len(shards), *shards[0].shape), ranks)
-
-    def _layer_weights(self, layer):
-        for shape, shards in self.weights:
-            views = []
-            for bank in shards:
-                offset = layer * prod(shape) * bank.dtype.itemsize
-                views.append(self.device_tensor(bank.data_ptr + offset, shape, bank.dtype, buffer=bank.buffer,
-                                                byte_offset=bank.byte_offset + offset))
-            yield self._stack(views, self.ranks)
 
     def __call__(self, student, packets, gradients):
         owner, layer, rows = gradients.owner, gradients.layer, gradients.rows

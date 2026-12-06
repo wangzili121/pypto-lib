@@ -9,9 +9,9 @@
 """Batch routed-expert input VJPs by expert and return them to their source lanes."""
 
 from dataclasses import dataclass
-from math import prod
 from time import perf_counter
 
+from ...device_views import resident_layer_weights
 from .expert_vjp import make_packed_expert_vjp
 
 
@@ -181,18 +181,18 @@ class PackedExpertGradients:
 class PackedExpertReverse:
     def __init__(self, runtime, config, graph, banks, block, hidden, intermediate, topk, local_experts, tp):
         import torch
-        from pypto.runtime import DeviceTensor, StackedDeviceTensor
+        from pypto.runtime import StackedDeviceTensor
 
         self.runtime, self.config, self.graph = runtime, config, graph
         self.shape = ((local_experts, intermediate, hidden), (local_experts, intermediate),
                       (local_experts, intermediate, hidden), (local_experts, intermediate),
                       (local_experts, hidden, intermediate), (local_experts, hidden))
         self.ranks = tuple(range(len(banks)))
-        self.banks = tuple(tuple(rank[name] for rank in banks)
-                           for name in ("routed_w1", "routed_w1_scale", "routed_w3", "routed_w3_scale",
-                                        "routed_w2", "routed_w2_scale"))
-        self._layer_weight_views = {}
-        self.device_tensor, self.stacked = DeviceTensor, StackedDeviceTensor
+        weights = tuple(tuple(rank[name] for rank in banks)
+                        for name in ("routed_w1", "routed_w1_scale", "routed_w3", "routed_w3_scale",
+                                     "routed_w2", "routed_w2_scale"))
+        self._layer_weights = resident_layer_weights(tuple(zip(self.shape, weights, strict=True)), self.ranks)
+        self.stacked = StackedDeviceTensor
         self.epochs = {owner: 0 for owner in range(0, len(banks), tp)}
         output_shapes = ((block // tp, hidden), (block // tp, (topk + 7) // 8 * 8))
         self.outputs = tuple(self._stack([runtime.alloc_tensor(shape, torch.float32, worker_id=rank)
@@ -200,21 +200,6 @@ class PackedExpertReverse:
 
     def _stack(self, shards):
         return self.stacked(shards, (len(shards), *shards[0].shape), self.ranks)
-
-    def _layer_weights(self, layer):
-        if layer not in self._layer_weight_views:
-            # The expert banks are frozen, and their allocations live with this worker.
-            weights = []
-            for shape, shards in zip(self.shape, self.banks, strict=True):
-                elements = layer * prod(shape)
-                views = []
-                for shard in shards:
-                    offset = elements * shard.dtype.itemsize
-                    views.append(self.device_tensor(shard.data_ptr + offset, shape, shard.dtype, buffer=shard.buffer,
-                                                    byte_offset=shard.byte_offset + offset))
-                weights.append(self._stack(views))
-            self._layer_weight_views[layer] = tuple(weights)
-        return self._layer_weight_views[layer]
 
     def __call__(self, packets):
         weights = self._layer_weights(packets.layer)
