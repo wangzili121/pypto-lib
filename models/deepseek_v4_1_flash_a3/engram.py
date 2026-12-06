@@ -452,6 +452,22 @@ class HostEngram:
         if count > capacity or capacity <= 0:
             raise ValueError("Engram rows must fit the current-token capacity")
         hashes = self.hash_ids(token_ids, start_pos, request_id=request_id, commit=commit)
+        return self._read_rows(hashes, capacity)
+
+    def lookup_packed(self, requests, capacity):
+        """Read one Decode image while committing each request's own n-gram history."""
+        count = sum(len(tokens) for tokens, _, _ in requests)
+        if count > capacity or capacity <= 0:
+            raise ValueError("Engram rows must fit the current-token capacity")
+        if not requests:
+            width = self.primes.shape[1] * M.engram_head_dim
+            return torch.zeros((len(M.engram_layer_ids), capacity, width), dtype=torch.bfloat16)
+        hashes = [self.hash_ids(tokens, start, request_id=handle) for tokens, start, handle in requests]
+        rows = hashes[0] if len(hashes) == 1 else torch.cat(hashes, dim=1)
+        return self._read_rows(rows, capacity)
+
+    def _read_rows(self, hashes, capacity):
+        count = hashes.shape[1]
         layers = len(M.engram_layer_ids)
         width = self.primes.shape[1] * M.engram_head_dim
         # Each live row is overwritten below. Only a padded request needs zeros.

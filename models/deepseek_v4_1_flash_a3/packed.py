@@ -239,7 +239,10 @@ class PackedSession:
             n_half = (end // 2 + C.BLOCK_SIZE - 1) // C.BLOCK_SIZE
             half[row, :n_half] = physical[:n_half]
             state[row, 0] = handle.slot
-            lookups.append(g.engram.lookup(tokens, len(tokens), start, request_id=handle))
+            if index:
+                lookups.append((tokens, start, handle))
+            else:
+                lookups.append(g.engram.lookup(tokens, len(tokens), start, request_id=handle))
             ids.extend(tokens)
             positions.extend(range(start, end))
             owners.extend([row] * len(tokens))
@@ -268,11 +271,14 @@ class PackedSession:
         emb = g.weights.lookup_rows(torch.tensor(ids, dtype=torch.int64))
         initial = torch.zeros((capacity, C.FLASH.hc_mult), dtype=torch.float32)
         initial[:, 0] = 1
-        engram = torch.zeros((2, capacity, template["engram_lookup"].shape[-1]), dtype=torch.bfloat16)
-        first = 0
-        for lookup, end in zip(lookups, lengths, strict=True):
-            engram[:, first:end].copy_(lookup)
-            first = end
+        if index:
+            engram = g.engram.lookup_packed(lookups, capacity)
+        else:
+            engram = torch.zeros((2, capacity, template["engram_lookup"].shape[-1]), dtype=torch.bfloat16)
+            first = 0
+            for lookup, end in zip(lookups, lengths, strict=True):
+                engram[:, first:end].copy_(lookup)
+                first = end
         window_slots = pad(slots)
         # Decode consumes FP32 residual input. Widen while filling the padded
         # tensor instead of materializing both padded BF16 and FP32 arrays.

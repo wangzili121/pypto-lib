@@ -658,7 +658,7 @@ def test_decode_excludes_touched_pages_beyond_visible_prefix():
     session.graphs.host_io = {"idle_inputs": (stage, stage)}
     session.graphs.rope_tables = (None, None)
     session.graphs.weights = SimpleNamespace(lookup_rows=lambda ids: torch.zeros((len(ids), c.FLASH.hidden_size)))
-    session.graphs.engram.lookup = lambda ids, cap, offset, **_: torch.zeros((2, cap, 1), dtype=torch.bfloat16)
+    session.graphs.engram.lookup_packed = lambda requests, cap: torch.zeros((2, cap, 1), dtype=torch.bfloat16)
     values, _, _ = session._inputs([(record, (2,))], 1, 16)
     assert values["c1a_index_block_table"][0].tolist() == [0, 1, -1]
     assert values["c2a_index_block_table"][0].tolist() == [0, -1]
@@ -682,6 +682,46 @@ def test_decode_cache_rows_match_paged_reference_across_window_and_pair_boundari
         results = session._decode_cache_rows(pos, req, table)
         for value, expected in zip(results, (slots, window, compressed), strict=True):
             torch.testing.assert_close(value, expected, rtol=0, atol=0)
+
+
+def test_packed_engram_preserves_independent_histories_after_rejection():
+    from models.deepseek_v4_1_flash_a3.engram import HostEngram
+
+    def read_table(name, ids):
+        if name.endswith(".weight"):
+            lanes = torch.arange(c.FLASH.engram_head_dim)
+            return ((ids[:, None] + lanes) % 31 - 15).to(torch.int8)
+        return (ids[:, None] % 7 + 1).float().expand(-1, c.FLASH.engram_head_dim // 32) / 8
+
+    def create():
+        engram = object.__new__(HostEngram)
+        engram.checkpoint = SimpleNamespace(tensor_rows=read_table)
+        engram.token_map = torch.arange(64)
+        engram.pad_id = 0
+        engram.history = {}
+        columns = (c.FLASH.engram_max_ngram_size - 1) * c.FLASH.engram_n_heads
+        engram.primes = torch.full((len(c.FLASH.engram_layer_ids), columns), 41)
+        engram.offsets = engram.primes.cumsum(-1) - engram.primes
+        engram.multipliers = torch.arange(1, 1 + 2 * c.FLASH.engram_max_ngram_size, 2).repeat(
+            len(c.FLASH.engram_layer_ids), 1,
+        )
+        engram.hash_ids([1, 2, 3], request_id="a")
+        engram.hash_ids([8, 9], request_id="b")
+        return engram
+
+    expected, actual = create(), create()
+    queries = [((10, 11, 12), 3, "a"), ((10, 11), 2, "b")]
+    individual = [expected.lookup(ids, len(ids), start, request_id=handle) for ids, start, handle in queries]
+    rows = actual.lookup_packed(queries, 8)
+    torch.testing.assert_close(rows[:, :5], torch.cat(individual, dim=1), rtol=0, atol=0)
+    assert not rows[:, 5:].any()
+    assert not actual.lookup_packed([], 8).any()
+    for engram in (expected, actual):
+        engram.history["a"] = engram.history["a"][:4]
+    following = actual.lookup_packed([((15,), 4, "a")], 1)
+    torch.testing.assert_close(following, expected.lookup([15], 1, 4, request_id="a"), rtol=0, atol=0)
+    for handle in ("a", "b"):
+        assert torch.equal(actual.history[handle], expected.history[handle])
 
 
 @pytest.mark.parametrize("registered", (False, True))
